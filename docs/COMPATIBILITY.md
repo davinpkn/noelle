@@ -55,8 +55,8 @@ the first suites), **no** (out of scope).
 | `WITH` CTEs, including recursive | now | a recursive CTE needs a `UNION`/`UNION ALL` anchor and stops at `MAXRECURSION` 100; a column list names the anchor before the recursive member |
 | `OPENJSON(json [, path]) [WITH (column type 'path', …)]` | now | arrays and objects; `key`, `value` and `type` without `WITH`, scalar/array/object paths with it |
 | `STRING_SPLIT(value, separator)`, `(VALUES …) AS alias(columns)` | now | one row per piece or per tuple |
-| Window functions (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, aggregate windows) | now | `PARTITION BY`/`ORDER BY` only; an explicit `ROWS`/`RANGE` frame reports 51000 |
-| `PIVOT` | now | `source PIVOT (agg FOR column IN (…)) [AS alias]`: the pivot column's values become columns, the other projected columns are the grouping key; `SUM`, `AVG`, `COUNT`, `COUNT_BIG`, `MIN` and `MAX`. `UNPIVOT` stays 51000 |
+| Window functions (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, aggregate windows) | now | `PARTITION BY`, `ORDER BY`, and explicit `ROWS`/`RANGE` frames (`BETWEEN … AND …` and single-bound shorthand, including peer groups in `RANGE`) across aggregates and `FIRST_VALUE`/`LAST_VALUE` |
+| `PIVOT` and `UNPIVOT` | now | `source PIVOT (agg FOR column IN (…)) [AS alias]`: the pivot column's values become columns, the other projected columns are the grouping key; `SUM`, `AVG`, `COUNT`, `COUNT_BIG`, `MIN` and `MAX`. `source UNPIVOT (value FOR name IN (…)) [AS alias]` turns listed columns into rows and skips `NULL` values |
 | `FOR JSON PATH` | now | `INCLUDE_NULL_VALUES`, `WITHOUT_ARRAY_WRAPPER` and `ROOT`; `AUTO` serialises the same flat rows |
 | `FOR XML PATH`, `.nodes('/path')` and `.value(path, type)` | now | `PATH('')` concatenates rows; `PATH` ignores `ELEMENTS`, as SQL Server does; `ROOT`, `TYPE`, `BINARY BASE64`, `RAW`, `AUTO` and `EXPLICIT` report 51000. `value()` accepts `.`, child names (`c[1]`, `name`), `text()` and `(path/text())[1]`; `.query('.')` is the node itself |
 | `BACKUP DATABASE … TO DISK`, `RESTORE DATABASE … FROM DISK`, `DROP DATABASE`, `ALTER DATABASE … SET SINGLE_USER` | now | the backup is an in-memory catalog snapshot keyed by the path, so no file is written; `MOVE` clauses are accepted and ignored |
@@ -104,7 +104,7 @@ object name and line, so a caller can see exactly which routines were skipped.
 | `SUM`, `AVG`, `MIN`, `MAX`, `COUNT`, `COUNT_BIG` aggregates | now | decimal results keep the input scale (`AVG` uses scale 6); `DISTINCT` is accepted for `COUNT`, `COUNT_BIG`, `SUM` and `AVG` |
 | `ERROR_MESSAGE`, `ERROR_NUMBER`, `ERROR_SEVERITY`, `ERROR_STATE`, `ERROR_LINE`, `ERROR_PROCEDURE` | now (inside `CATCH`) |
 | Scalar user functions (`CREATE FUNCTION … RETURNS …`) | now for a body that is one `RETURN <expr>`; a larger body reports 51000 by name |
-| `FORMAT` | no (rare in older corpora) |
+| `FORMAT` | now | .NET-style date/time and numeric format strings (`N`, `F`, `C`, `P`, `D`, `X`/`x`, `G`, `E`, custom `0`/`#`/`,`/`.`, standard and custom date/time tokens) with culture support (`en-US`, `pt-BR`, `de-DE`, etc.); returns `nvarchar(4000)` or `NULL` |
 | `SERVERPROPERTY('InstanceDefaultDataPath'/'InstanceDefaultBackupPath'/'ProductVersion'/'ProductLevel'/'Edition'/'EngineEdition')` | now | fixed values; the data path is `/var/opt/mssql/data/` |
 | `TRY_CAST`, `IIF`, `OPENJSON` | now | see the statement table |
 

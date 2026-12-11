@@ -5098,6 +5098,24 @@ impl Engine {
                 }
                 Ok(SqlValue::String(text))
             }
+            "FORMAT" => {
+                if args.len() > 3 {
+                    return Err(EngineError::new(
+                        174,
+                        15,
+                        1,
+                        "The format function requires 2 to 3 arguments.",
+                        1,
+                    ));
+                }
+                let value = self.eval_scoped(session, arg(args, 0)?, scope)?;
+                let format = self.eval_scoped(session, arg(args, 1)?, scope)?;
+                let culture = args
+                    .get(2)
+                    .map(|expr| self.eval_scoped(session, expr, scope))
+                    .transpose()?;
+                crate::format::format_value(&value, &format, culture.as_ref())
+            }
             "CONCAT" => {
                 let mut text = String::new();
                 for argument in args {
@@ -6197,6 +6215,7 @@ fn static_type(expr: &Expr, table: Option<&Table>) -> SqlType {
             "QUOTENAME" => SqlType::NVarChar { length: 258 },
             "DATEADD" => SqlType::DateTime2 { scale: 3 },
             "DATENAME" => SqlType::NVarChar { length: 30 },
+            "FORMAT" => SqlType::NVarChar { length: 4000 },
             "CHAR" | "NCHAR" | "REVERSE" | "REPLICATE" | "SPACE" => SqlType::NVarChar {
                 length: noelle_types::MAX_LENGTH,
             },

@@ -426,6 +426,20 @@ pub enum TableFactor {
         values: Vec<(SqlValue, String)>,
         alias: Option<String>,
     },
+    /// `source UNPIVOT (value_col FOR name_col IN (col1, col2, …)) [AS alias]`.
+    ///
+    /// Turns each listed source column into a row with `(value_col, name_col)`,
+    /// omitting rows where the unpivoted value is `NULL` unless `include_nulls`
+    /// is set.
+    Unpivot {
+        source: Box<TableFactor>,
+        value_column: String,
+        name_column: String,
+        /// `(source_column_name, output_label)` pairs.
+        columns: Vec<(String, String)>,
+        include_nulls: bool,
+        alias: Option<String>,
+    },
     /// `OPENJSON(json [, path]) [WITH (column type 'path', …)] [AS alias]`.
     OpenJson {
         json: Expr,
@@ -874,6 +888,29 @@ pub enum Expr {
 pub struct WindowSpec {
     pub partition_by: Vec<Expr>,
     pub order_by: Vec<OrderByExpr>,
+    pub frame: Option<WindowFrame>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowFrame {
+    pub units: WindowFrameUnits,
+    pub start_bound: WindowFrameBound,
+    pub end_bound: WindowFrameBound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameUnits {
+    Rows,
+    Range,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowFrameBound {
+    UnboundedPreceding,
+    Preceding(Box<Expr>),
+    CurrentRow,
+    Following(Box<Expr>),
+    UnboundedFollowing,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

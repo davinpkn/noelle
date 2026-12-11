@@ -20,6 +20,7 @@ pub mod catalog;
 pub mod datetime;
 pub mod error;
 pub mod executor;
+mod format;
 pub mod frontend;
 pub mod ir;
 mod json;

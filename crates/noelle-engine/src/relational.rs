@@ -21,7 +21,8 @@ use crate::error::EngineError;
 use crate::executor::Session;
 use crate::ir::{
     BinaryOp, Cte, Expr, ForXml, Join, JoinConstraint, JoinOperator, OrderByExpr, Query, Select,
-    SetExpr, SetOperator, TableFactor, TableWithJoins, Top, UnaryOp, WindowSpec,
+    SetExpr, SetOperator, TableFactor, TableWithJoins, Top, UnaryOp, WindowFrame, WindowFrameBound,
+    WindowFrameUnits, WindowSpec,
 };
 use crate::locks::{Mode, Request, Resource};
 
@@ -1194,6 +1195,10 @@ impl<'a> QueryExecutor<'a> {
             TableFactor::Pivot { source, .. } => {
                 let relation = self.execute_table_factor(ctx, source)?;
                 pivot_relation(self, ctx, &relation, factor)
+            }
+            TableFactor::Unpivot { source, .. } => {
+                let relation = self.execute_table_factor(ctx, source)?;
+                unpivot_relation(&relation, factor)
             }
             TableFactor::OpenJson {
                 json,
@@ -2611,64 +2616,341 @@ impl<'a> QueryExecutor<'a> {
                 }
                 Ok(())
             }
-            "LEAD" | "LAG" | "FIRST_VALUE" | "LAST_VALUE" => {
+            "LEAD" | "LAG" => {
                 for (position, &index) in sorted.iter().enumerate() {
-                    let source_row = match upper.as_str() {
-                        "FIRST_VALUE" => sorted.first().copied().unwrap_or(index),
-                        "LAST_VALUE" => sorted.last().copied().unwrap_or(index),
-                        _ => {
-                            let frame = logical_frame(source, groups, index);
-                            let row_ctx = ctx.with_frame(frame);
-                            let offset = args
-                                .get(1)
-                                .map(|argument| self.eval(&row_ctx, argument))
-                                .transpose()?
-                                .and_then(|value| int_of(&value))
-                                .unwrap_or(1);
-                            let offset = usize::try_from(offset).unwrap_or(0);
-                            if upper == "LAG" && offset > position {
-                                let default = args
-                                    .get(2)
-                                    .map(|argument| self.eval(&row_ctx, argument))
-                                    .transpose()?;
-                                values[index] = default.unwrap_or(SqlValue::Null);
-                                continue;
-                            }
-                            let target = if upper == "LEAD" {
-                                position.saturating_add(offset)
-                            } else {
-                                position.saturating_sub(offset)
-                            };
-                            if target >= sorted.len() {
-                                let default = args
-                                    .get(2)
-                                    .map(|argument| self.eval(&row_ctx, argument))
-                                    .transpose()?;
-                                values[index] = default.unwrap_or(SqlValue::Null);
-                                continue;
-                            }
-                            sorted[target]
-                        }
+                    let frame = logical_frame(source, groups, index);
+                    let row_ctx = ctx.with_frame(frame);
+                    let offset = args
+                        .get(1)
+                        .map(|argument| self.eval(&row_ctx, argument))
+                        .transpose()?
+                        .and_then(|value| int_of(&value))
+                        .unwrap_or(1);
+                    let offset = usize::try_from(offset).unwrap_or(0);
+                    if upper == "LAG" && offset > position {
+                        let default = args
+                            .get(2)
+                            .map(|argument| self.eval(&row_ctx, argument))
+                            .transpose()?;
+                        values[index] = default.unwrap_or(SqlValue::Null);
+                        continue;
+                    }
+                    let target = if upper == "LEAD" {
+                        position.saturating_add(offset)
+                    } else {
+                        position.saturating_sub(offset)
                     };
-                    let frame = logical_frame(source, groups, source_row);
+                    if target >= sorted.len() {
+                        let default = args
+                            .get(2)
+                            .map(|argument| self.eval(&row_ctx, argument))
+                            .transpose()?;
+                        values[index] = default.unwrap_or(SqlValue::Null);
+                        continue;
+                    }
+                    let frame = logical_frame(source, groups, sorted[target]);
                     let row_ctx = ctx.with_frame(frame);
                     values[index] = self.eval(&row_ctx, arg(args, 0)?)?;
                 }
                 Ok(())
             }
-            _ => {
+            "FIRST_VALUE" | "LAST_VALUE" => {
+                let peers = self.compute_peer_bounds(ctx, source, groups, spec, sorted)?;
+                let range_keys = self.compute_range_keys(ctx, source, groups, spec, sorted)?;
                 for (position, &index) in sorted.iter().enumerate() {
-                    let end = if spec.order_by.is_empty() {
-                        sorted.len()
+                    let slice = self.window_frame_slice(
+                        ctx,
+                        source,
+                        groups,
+                        spec,
+                        sorted,
+                        &peers,
+                        range_keys.as_deref(),
+                        position,
+                        index,
+                    )?;
+                    let chosen = if upper == "FIRST_VALUE" {
+                        slice.first().copied()
                     } else {
-                        position + 1
+                        slice.last().copied()
                     };
-                    let rows: Vec<usize> = sorted[..end].iter().map(|&row| physical(row)).collect();
+                    values[index] = match chosen {
+                        Some(source_row) => {
+                            let frame = logical_frame(source, groups, source_row);
+                            let row_ctx = ctx.with_frame(frame);
+                            self.eval(&row_ctx, arg(args, 0)?)?
+                        }
+                        None => SqlValue::Null,
+                    };
+                }
+                Ok(())
+            }
+            _ => {
+                let peers = self.compute_peer_bounds(ctx, source, groups, spec, sorted)?;
+                let range_keys = self.compute_range_keys(ctx, source, groups, spec, sorted)?;
+                for (position, &index) in sorted.iter().enumerate() {
+                    let slice = self.window_frame_slice(
+                        ctx,
+                        source,
+                        groups,
+                        spec,
+                        sorted,
+                        &peers,
+                        range_keys.as_deref(),
+                        position,
+                        index,
+                    )?;
+                    let rows: Vec<usize> = slice.iter().map(|&row| physical(row)).collect();
                     values[index] = self.eval_aggregate_rows(ctx, name, args, distinct, &rows)?;
                 }
                 Ok(())
             }
         }
+    }
+
+    /// Precomputes `(peer_start, peer_end)` inclusive indices for every position
+    /// in `sorted`. Rows with equal `ORDER BY` keys share the same peer group.
+    fn compute_peer_bounds(
+        &self,
+        ctx: &Ctx<'_>,
+        source: &Relation,
+        groups: Option<&[Group]>,
+        spec: &WindowSpec,
+        sorted: &[usize],
+    ) -> Result<Vec<(usize, usize)>, EngineError> {
+        let len = sorted.len();
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if spec.order_by.is_empty() {
+            return Ok(vec![(0, len - 1); len]);
+        }
+        let mut bounds = vec![(0_usize, 0_usize); len];
+        let mut start = 0_usize;
+        while start < len {
+            let mut end = start;
+            while end + 1 < len
+                && self.window_keys_equal(
+                    ctx,
+                    source,
+                    groups,
+                    spec,
+                    sorted[start],
+                    sorted[end + 1],
+                )?
+            {
+                end += 1;
+            }
+            for slot in &mut bounds[start..=end] {
+                *slot = (start, end);
+            }
+            start = end + 1;
+        }
+        Ok(bounds)
+    }
+
+    /// Evaluates the single `ORDER BY` key when a `RANGE` frame uses numeric
+    /// `<n> PRECEDING` / `<n> FOLLOWING` bounds.
+    fn compute_range_keys(
+        &self,
+        ctx: &Ctx<'_>,
+        source: &Relation,
+        groups: Option<&[Group]>,
+        spec: &WindowSpec,
+        sorted: &[usize],
+    ) -> Result<Option<Vec<SqlValue>>, EngineError> {
+        let Some(frame) = &spec.frame else {
+            return Ok(None);
+        };
+        if frame.units != WindowFrameUnits::Range {
+            return Ok(None);
+        }
+        let has_offset = matches!(
+            frame.start_bound,
+            WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+        ) || matches!(
+            frame.end_bound,
+            WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+        );
+        if !has_offset {
+            return Ok(None);
+        }
+        if spec.order_by.len() != 1 {
+            return Err(EngineError::new(
+                10751,
+                15,
+                1,
+                "The ORDER BY in window frame with RANGE offset must contain exactly one expression.",
+                1,
+            ));
+        }
+        let mut keys = Vec::with_capacity(sorted.len());
+        for &index in sorted {
+            let frame_ctx = logical_frame(source, groups, index);
+            let row_ctx = ctx.with_frame(frame_ctx);
+            keys.push(self.eval(&row_ctx, &spec.order_by[0].expr)?);
+        }
+        Ok(Some(keys))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn window_frame_slice<'s>(
+        &self,
+        ctx: &Ctx<'_>,
+        source: &Relation,
+        groups: Option<&[Group]>,
+        spec: &WindowSpec,
+        sorted: &'s [usize],
+        peers: &[(usize, usize)],
+        range_keys: Option<&[SqlValue]>,
+        position: usize,
+        index: usize,
+    ) -> Result<&'s [usize], EngineError> {
+        let len = sorted.len();
+        if len == 0 {
+            return Ok(&[]);
+        }
+        let default_frame = if spec.order_by.is_empty() {
+            WindowFrame {
+                units: WindowFrameUnits::Rows,
+                start_bound: WindowFrameBound::UnboundedPreceding,
+                end_bound: WindowFrameBound::UnboundedFollowing,
+            }
+        } else {
+            WindowFrame {
+                units: WindowFrameUnits::Range,
+                start_bound: WindowFrameBound::UnboundedPreceding,
+                end_bound: WindowFrameBound::CurrentRow,
+            }
+        };
+        let frame = spec.frame.as_ref().unwrap_or(&default_frame);
+
+        match frame.units {
+            WindowFrameUnits::Rows => {
+                let row_frame = logical_frame(source, groups, index);
+                let row_ctx = ctx.with_frame(row_frame);
+                let pos = isize::try_from(position).unwrap_or(0);
+                let last = isize::try_from(len - 1).unwrap_or(0);
+                let start = match &frame.start_bound {
+                    WindowFrameBound::UnboundedPreceding => 0,
+                    WindowFrameBound::CurrentRow => pos,
+                    WindowFrameBound::UnboundedFollowing => last,
+                    WindowFrameBound::Preceding(expr) => {
+                        pos - self.eval_frame_row_offset(&row_ctx, expr)?
+                    }
+                    WindowFrameBound::Following(expr) => {
+                        pos + self.eval_frame_row_offset(&row_ctx, expr)?
+                    }
+                };
+                let end = match &frame.end_bound {
+                    WindowFrameBound::UnboundedPreceding => 0,
+                    WindowFrameBound::CurrentRow => pos,
+                    WindowFrameBound::UnboundedFollowing => last,
+                    WindowFrameBound::Preceding(expr) => {
+                        pos - self.eval_frame_row_offset(&row_ctx, expr)?
+                    }
+                    WindowFrameBound::Following(expr) => {
+                        pos + self.eval_frame_row_offset(&row_ctx, expr)?
+                    }
+                };
+                if start > end || end < 0 || start > last {
+                    return Ok(&[]);
+                }
+                let lo = usize::try_from(start.max(0)).unwrap_or(0);
+                let hi = usize::try_from(end.min(last)).unwrap_or(len - 1);
+                Ok(&sorted[lo..=hi])
+            }
+            WindowFrameUnits::Range => {
+                let (peer_start, peer_end) = peers[position];
+                let asc = spec
+                    .order_by
+                    .first()
+                    .and_then(|order| order.asc)
+                    .unwrap_or(true);
+                let row_frame = logical_frame(source, groups, index);
+                let row_ctx = ctx.with_frame(row_frame);
+
+                let lo = match &frame.start_bound {
+                    WindowFrameBound::UnboundedPreceding => 0,
+                    WindowFrameBound::CurrentRow => peer_start,
+                    WindowFrameBound::UnboundedFollowing => len - 1,
+                    WindowFrameBound::Preceding(expr) => {
+                        let offset = self.eval_frame_range_offset(&row_ctx, expr)?;
+                        range_start_index(range_keys, position, peer_start, offset, true, asc)
+                    }
+                    WindowFrameBound::Following(expr) => {
+                        let offset = self.eval_frame_range_offset(&row_ctx, expr)?;
+                        range_start_index(range_keys, position, peer_start, offset, false, asc)
+                    }
+                };
+                let hi_opt = match &frame.end_bound {
+                    WindowFrameBound::UnboundedPreceding => Some(0),
+                    WindowFrameBound::CurrentRow => Some(peer_end),
+                    WindowFrameBound::UnboundedFollowing => Some(len - 1),
+                    WindowFrameBound::Preceding(expr) => {
+                        let offset = self.eval_frame_range_offset(&row_ctx, expr)?;
+                        range_end_index(range_keys, position, peer_end, offset, true, asc)
+                    }
+                    WindowFrameBound::Following(expr) => {
+                        let offset = self.eval_frame_range_offset(&row_ctx, expr)?;
+                        range_end_index(range_keys, position, peer_end, offset, false, asc)
+                    }
+                };
+                let Some(hi) = hi_opt else {
+                    return Ok(&[]);
+                };
+                if lo > hi || lo >= len {
+                    return Ok(&[]);
+                }
+                Ok(&sorted[lo..=hi.min(len - 1)])
+            }
+        }
+    }
+
+    fn eval_frame_row_offset(&self, ctx: &Ctx<'_>, expr: &Expr) -> Result<isize, EngineError> {
+        let value = self.eval(ctx, expr)?;
+        let Some(n) = int_of(&value) else {
+            return Err(EngineError::new(
+                10759,
+                15,
+                1,
+                "The number of rows provided for a window frame must be a positive integer.",
+                1,
+            ));
+        };
+        if n < 0 {
+            return Err(EngineError::new(
+                10759,
+                15,
+                1,
+                "The number of rows provided for a window frame must be a positive integer.",
+                1,
+            ));
+        }
+        Ok(isize::try_from(n).unwrap_or(isize::MAX))
+    }
+
+    fn eval_frame_range_offset(&self, ctx: &Ctx<'_>, expr: &Expr) -> Result<Decimal, EngineError> {
+        let value = self.eval(ctx, expr)?;
+        let Some(d) = numeric_to_decimal(&value) else {
+            return Err(EngineError::new(
+                10759,
+                15,
+                1,
+                "The offset provided for a window frame must be a non-negative number.",
+                1,
+            ));
+        };
+        if d.is_sign_negative() {
+            return Err(EngineError::new(
+                10759,
+                15,
+                1,
+                "The offset provided for a window frame must be a non-negative number.",
+                1,
+            ));
+        }
+        Ok(d)
     }
 
     fn window_keys_equal(
@@ -3712,6 +3994,21 @@ impl<'a> QueryExecutor<'a> {
                 }
                 Ok(SqlValue::String(text))
             }
+            "FORMAT" => {
+                if args.len() > 3 {
+                    return Err(EngineError::new(
+                        174,
+                        15,
+                        1,
+                        "The format function requires 2 to 3 arguments.",
+                        1,
+                    ));
+                }
+                let value = self.eval(ctx, arg(args, 0)?)?;
+                let format = self.eval(ctx, arg(args, 1)?)?;
+                let culture = args.get(2).map(|expr| self.eval(ctx, expr)).transpose()?;
+                crate::format::format_value(&value, &format, culture.as_ref())
+            }
             "CONCAT" => {
                 // `CONCAT` treats a NULL argument as an empty string, unlike
                 // `+` with `CONCAT_NULL_YIELDS_NULL` on.
@@ -4358,6 +4655,7 @@ impl<'a> QueryExecutor<'a> {
                     "CONCAT" | "CONCAT_WS" | "LEFT" | "RIGHT" | "REPLACE" | "STUFF" => {
                         SqlType::NVarChar { length: MAX_LENGTH }
                     }
+                    "FORMAT" => SqlType::NVarChar { length: 4000 },
                     "CONTEXT_INFO" => SqlType::VarBinary { length: MAX_LENGTH },
                     "UPDATE" => SqlType::Bit,
                     "OBJECT_NAME" => SqlType::NVarChar { length: 128 },
@@ -5090,7 +5388,9 @@ fn factor_references(factor: &TableFactor, name: &str) -> bool {
         }
         TableFactor::Derived { query, .. } => query_references(query, name),
         TableFactor::NestedJoin { table, .. } => table_references(table, name),
-        TableFactor::Pivot { source, .. } => factor_references(source, name),
+        TableFactor::Pivot { source, .. } | TableFactor::Unpivot { source, .. } => {
+            factor_references(source, name)
+        }
         TableFactor::StringSplit {
             value, separator, ..
         } => expression_references(value, name) || expression_references(separator, name),
@@ -5206,6 +5506,164 @@ fn pivot_relation(
         }
         rows.push(row);
     }
+    Ok(Relation {
+        names: NameIndex::default(),
+        fields,
+        rows,
+    })
+}
+
+/// Computes the inclusive start index for a `RANGE` frame with a numeric
+/// `<offset> PRECEDING` (`preceding = true`) or `<offset> FOLLOWING` bound.
+fn range_start_index(
+    range_keys: Option<&[SqlValue]>,
+    position: usize,
+    peer_start: usize,
+    offset: Decimal,
+    preceding: bool,
+    asc: bool,
+) -> usize {
+    let Some(keys) = range_keys else {
+        return peer_start;
+    };
+    let Some(current) = keys.get(position).and_then(numeric_to_decimal) else {
+        return peer_start;
+    };
+    let threshold = if asc == preceding {
+        current - offset
+    } else {
+        current + offset
+    };
+    for (idx, key) in keys.iter().enumerate() {
+        let Some(val) = numeric_to_decimal(key) else {
+            continue;
+        };
+        let in_bound = if asc {
+            val >= threshold
+        } else {
+            val <= threshold
+        };
+        if in_bound {
+            return idx;
+        }
+    }
+    keys.len()
+}
+
+/// Computes the inclusive end index for a `RANGE` frame with a numeric
+/// `<offset> PRECEDING` (`preceding = true`) or `<offset> FOLLOWING` bound.
+fn range_end_index(
+    range_keys: Option<&[SqlValue]>,
+    position: usize,
+    peer_end: usize,
+    offset: Decimal,
+    preceding: bool,
+    asc: bool,
+) -> Option<usize> {
+    let keys = range_keys?;
+    let Some(current) = keys.get(position).and_then(numeric_to_decimal) else {
+        return Some(peer_end);
+    };
+    let threshold = if asc == preceding {
+        current - offset
+    } else {
+        current + offset
+    };
+    let mut last_match = None;
+    for (idx, key) in keys.iter().enumerate() {
+        let Some(val) = numeric_to_decimal(key) else {
+            continue;
+        };
+        let in_bound = if asc {
+            val <= threshold
+        } else {
+            val >= threshold
+        };
+        if in_bound {
+            last_match = Some(idx);
+        }
+    }
+    last_match
+}
+
+/// Applies `UNPIVOT`: turns each listed source column into one output row with
+/// `(value_column, name_column)`, skipping rows whose unpivoted value is `NULL`
+/// unless `include_nulls` is set.
+fn unpivot_relation(relation: &Relation, factor: &TableFactor) -> Result<Relation, EngineError> {
+    let TableFactor::Unpivot {
+        value_column,
+        name_column,
+        columns,
+        include_nulls,
+        alias,
+        ..
+    } = factor
+    else {
+        return Err(EngineError::unsupported("a non-UNPIVOT table factor", 1));
+    };
+
+    let mut unpivot_indices: Vec<(usize, &str)> = Vec::with_capacity(columns.len());
+    let mut unpivot_set: HashSet<usize> = HashSet::with_capacity(columns.len());
+    for (col_name, label) in columns {
+        let Some(index) = relation
+            .fields
+            .iter()
+            .position(|field| normalize(&field.name) == normalize(col_name))
+        else {
+            return Err(column_not_found(col_name));
+        };
+        unpivot_indices.push((index, label.as_str()));
+        unpivot_set.insert(index);
+    }
+
+    let kept_indices: Vec<usize> = (0..relation.fields.len())
+        .filter(|index| !unpivot_set.contains(index))
+        .collect();
+
+    let value_type = unpivot_indices
+        .iter()
+        .map(|(index, _)| relation.fields[*index].data_type)
+        .reduce(|left, right| coalesce_type([left, right]))
+        .unwrap_or(SqlType::NVarChar { length: MAX_LENGTH });
+
+    let mut fields: Vec<Field> = kept_indices
+        .iter()
+        .map(|index| {
+            let mut field = relation.fields[*index].clone();
+            if alias.is_some() {
+                field.qualifier.clone_from(alias);
+            }
+            field
+        })
+        .collect();
+    fields.push(Field {
+        name: value_column.clone(),
+        qualifier: alias.clone(),
+        data_type: value_type,
+    });
+    fields.push(Field {
+        name: name_column.clone(),
+        qualifier: alias.clone(),
+        data_type: SqlType::NVarChar { length: 128 },
+    });
+
+    let mut rows = Vec::with_capacity(relation.rows.len() * unpivot_indices.len());
+    for source_row in &relation.rows {
+        for &(col_index, label) in &unpivot_indices {
+            let value = &source_row[col_index];
+            if value.is_null() && !*include_nulls {
+                continue;
+            }
+            let mut row = Vec::with_capacity(fields.len());
+            for &kept in &kept_indices {
+                row.push(source_row[kept].clone());
+            }
+            row.push(value.clone());
+            row.push(SqlValue::String(label.to_owned()));
+            rows.push(row);
+        }
+    }
+
     Ok(Relation {
         names: NameIndex::default(),
         fields,
@@ -5996,6 +6454,7 @@ fn collect_from_names(item: &TableWithJoins, out: &mut Vec<String>) {
             }
             TableFactor::Derived { alias, .. }
             | TableFactor::Pivot { alias, .. }
+            | TableFactor::Unpivot { alias, .. }
             | TableFactor::OpenJson { alias, .. }
             | TableFactor::StringSplit { alias, .. }
             | TableFactor::Values { alias, .. }

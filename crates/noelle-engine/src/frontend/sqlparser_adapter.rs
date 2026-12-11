@@ -947,6 +947,43 @@ fn lower_table_factor(
                 alias: alias.as_ref().map(|alias| alias.name.value.clone()),
             })
         }
+        SqlTableFactor::Unpivot {
+            table,
+            value,
+            name,
+            columns,
+            null_inclusion,
+            alias,
+        } => {
+            let ir::Expr::Identifier(value_column) = lower_expr(value, line)? else {
+                return unsupported("UNPIVOT with a non-column value expression", line);
+            };
+            let mut unpivot_columns = Vec::with_capacity(columns.len());
+            for item in columns {
+                let col_name = match lower_expr(&item.expr, line)? {
+                    ir::Expr::Identifier(col) => col,
+                    other => {
+                        return unsupported(
+                            format!("UNPIVOT column {}", other.display_name()),
+                            line,
+                        );
+                    }
+                };
+                let label = item
+                    .alias
+                    .as_ref()
+                    .map_or_else(|| col_name.clone(), |alias| alias.value.clone());
+                unpivot_columns.push((col_name, label));
+            }
+            Ok(ir::TableFactor::Unpivot {
+                source: Box::new(lower_table_factor(table, line)?),
+                value_column,
+                name_column: name.value.clone(),
+                columns: unpivot_columns,
+                include_nulls: matches!(null_inclusion, Some(ast::NullInclusion::IncludeNulls)),
+                alias: alias.as_ref().map(|alias| alias.name.value.clone()),
+            })
+        }
         other => unsupported(table_factor_name(other), line),
     }
 }
@@ -2124,12 +2161,14 @@ fn lower_function(function: &ast::Function, line: u32) -> Result<ir::Expr, Engin
     let over = match &function.over {
         None => None,
         Some(ast::WindowType::WindowSpec(spec)) => {
-            if spec.window_frame.is_some() {
-                return unsupported("window frame", line);
-            }
             if spec.window_name.is_some() {
                 return unsupported("named window", line);
             }
+            let frame = spec
+                .window_frame
+                .as_ref()
+                .map(|frame| lower_window_frame(frame, line))
+                .transpose()?;
             Some(ir::WindowSpec {
                 partition_by: spec
                     .partition_by
@@ -2141,6 +2180,7 @@ fn lower_function(function: &ast::Function, line: u32) -> Result<ir::Expr, Engin
                     .iter()
                     .map(|expr| lower_order_expr(expr, line))
                     .collect::<Result<Vec<_>, _>>()?,
+                frame,
             })
         }
         Some(ast::WindowType::NamedWindow(_)) => return unsupported("named window", line),
@@ -2171,6 +2211,59 @@ fn lower_function(function: &ast::Function, line: u32) -> Result<ir::Expr, Engin
         over,
         within_group,
     })
+}
+
+fn lower_window_frame(frame: &ast::WindowFrame, line: u32) -> Result<ir::WindowFrame, EngineError> {
+    let units = match frame.units {
+        ast::WindowFrameUnits::Rows => ir::WindowFrameUnits::Rows,
+        ast::WindowFrameUnits::Range => ir::WindowFrameUnits::Range,
+        ast::WindowFrameUnits::Groups => return unsupported("GROUPS window frame", line),
+    };
+    let start_bound = lower_window_frame_bound(&frame.start_bound, line)?;
+    let end_bound = match &frame.end_bound {
+        Some(end) => lower_window_frame_bound(end, line)?,
+        None => ir::WindowFrameBound::CurrentRow,
+    };
+    if matches!(start_bound, ir::WindowFrameBound::UnboundedFollowing) {
+        return Err(EngineError::new(
+            4191,
+            15,
+            1,
+            "The window frame bound 'UNBOUNDED FOLLOWING' cannot be used as the start of a frame.",
+            line,
+        ));
+    }
+    if matches!(end_bound, ir::WindowFrameBound::UnboundedPreceding) {
+        return Err(EngineError::new(
+            4192,
+            15,
+            1,
+            "The window frame bound 'UNBOUNDED PRECEDING' cannot be used as the end of a frame.",
+            line,
+        ));
+    }
+    Ok(ir::WindowFrame {
+        units,
+        start_bound,
+        end_bound,
+    })
+}
+
+fn lower_window_frame_bound(
+    bound: &ast::WindowFrameBound,
+    line: u32,
+) -> Result<ir::WindowFrameBound, EngineError> {
+    match bound {
+        ast::WindowFrameBound::CurrentRow => Ok(ir::WindowFrameBound::CurrentRow),
+        ast::WindowFrameBound::Preceding(None) => Ok(ir::WindowFrameBound::UnboundedPreceding),
+        ast::WindowFrameBound::Preceding(Some(expr)) => Ok(ir::WindowFrameBound::Preceding(
+            Box::new(lower_expr(expr, line)?),
+        )),
+        ast::WindowFrameBound::Following(None) => Ok(ir::WindowFrameBound::UnboundedFollowing),
+        ast::WindowFrameBound::Following(Some(expr)) => Ok(ir::WindowFrameBound::Following(
+            Box::new(lower_expr(expr, line)?),
+        )),
+    }
 }
 
 /// The `geography` instance methods T-SQL spells `value.Method(args)`. Only
