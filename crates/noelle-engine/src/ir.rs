@@ -126,12 +126,14 @@ pub enum Statement {
         /// `Some(Some(value))` sets the current value.
         reseed: Option<Option<Expr>>,
     },
-    /// `ALTER TABLE … CHECK|NOCHECK CONSTRAINT <name|ALL>`.
+    /// `ALTER TABLE … [WITH CHECK|NOCHECK] CHECK|NOCHECK CONSTRAINT <name|ALL>`.
     SetConstraints {
         table: String,
         /// `None` is the `ALL` form.
         name: Option<String>,
         enabled: bool,
+        /// `true` when `WITH CHECK` was explicitly requested to validate existing rows.
+        with_check: bool,
     },
     /// `ENABLE|DISABLE TRIGGER <name|ALL> ON <table>`.
     SetTrigger {
@@ -582,11 +584,8 @@ pub struct CreateTable {
     pub constraints: Vec<TableConstraint>,
 }
 
-/// `CREATE [OR ALTER] TRIGGER <name> ON <table> {AFTER|FOR|INSTEAD OF}
+/// `CREATE [OR ALTER] TRIGGER <name> ON <table|view> {AFTER|FOR|INSTEAD OF}
 /// {INSERT|UPDATE|DELETE} AS <body>`.
-///
-/// Only `AFTER` triggers fire; `INSTEAD OF` is parsed and stored so a schema
-/// containing one still loads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trigger {
     pub schema: Option<String>,
@@ -615,14 +614,11 @@ impl Trigger {
 pub enum TriggerTiming {
     /// `AFTER` or its `FOR` synonym.
     After,
-    /// `INSTEAD OF`; stored but not executed.
+    /// `INSTEAD OF`: replaces the base DML mutation on a table or view.
     InsteadOf,
 }
 
-/// `ALTER TABLE <table> ADD …`.
-///
-/// Only key constraints are modelled, which is all a corpus needs on a temp
-/// table; a column addition is reported as Msg 51000 by the parser.
+/// `ALTER TABLE <table> [WITH CHECK|NOCHECK] ADD|DROP …`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlterTable {
     pub table: String,
@@ -633,6 +629,9 @@ pub struct AlterTable {
     pub defaults: Vec<DefaultConstraint>,
     /// `ALTER TABLE … DROP CONSTRAINT|COLUMN`.
     pub drops: Vec<AlterTableDrop>,
+    /// Whether newly added constraints should validate existing rows (`true` by
+    /// default and for `WITH CHECK`; `false` for `WITH NOCHECK`).
+    pub with_check: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -735,6 +734,8 @@ pub struct ColumnDefinition {
     /// The name given by `CONSTRAINT <name> UNIQUE`.
     pub unique_name: Option<String>,
     pub references: Option<ForeignKeyReference>,
+    /// Column-level `[CONSTRAINT <name>] CHECK (<expr>)` constraints.
+    pub checks: Vec<(Option<String>, Expr)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -764,6 +765,8 @@ pub struct ForeignKeyReference {
     pub referenced_columns: Vec<String>,
     /// `ON DELETE CASCADE`: deleting the parent row deletes the child rows.
     pub on_delete_cascade: bool,
+    /// `ON UPDATE CASCADE`: updating the parent key updates the child rows.
+    pub on_update_cascade: bool,
 }
 
 /// A scalar expression.

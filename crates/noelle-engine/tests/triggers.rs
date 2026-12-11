@@ -237,7 +237,7 @@ fn trigger_events_are_stored() {
 }
 
 #[test]
-fn instead_of_is_stored_but_does_not_fire() {
+fn instead_of_insert_replaces_base_mutation() {
     let engine = engine();
     let mut session = session();
 
@@ -258,11 +258,17 @@ fn instead_of_is_stored_but_does_not_fire() {
         "INSERT INTO dbo.orders (id, amount) VALUES (7, 100)",
     );
 
-    // The row lands normally: `INSTEAD OF` is parsed and stored, but noelle
-    // only executes `AFTER` triggers.
+    // The base INSERT is skipped and only the INSTEAD OF trigger body runs.
     let outcome = execute_ok(&engine, &mut session, "SELECT id FROM dbo.orders");
-    assert_eq!(outcome.result_sets[0].rows, vec![vec![SqlValue::Int(7)]]);
-    assert!(audit_rows(&engine, &mut session).is_empty());
+    assert!(outcome.result_sets[0].rows.is_empty());
+    assert_eq!(
+        audit_rows(&engine, &mut session),
+        vec![vec![
+            SqlValue::Int(7),
+            SqlValue::Int(100),
+            SqlValue::String("instead".to_owned()),
+        ]]
+    );
 }
 
 #[test]

@@ -1796,31 +1796,43 @@ impl Parser<'_> {
             };
             let end = self.statement_end(start);
             self.pos = end;
-            let _ = with_check;
             return Ok(Some(ir::Statement::SetConstraints {
                 table,
                 name,
                 enabled,
+                with_check: with_check == Some(true),
             }));
         }
         // Not a constraint toggle: re-read the statement the legacy way, which
-        // drops the trust prefix before lowering the real ALTER TABLE.
+        // strips the `WITH CHECK|NOCHECK` prefix before lowering the real ALTER
+        // TABLE and preserves whether existing rows should be validated.
         self.pos = after_table;
-        if self.eat_word("WITH") {
-            if !self.eat_word("CHECK") && !self.eat_word("NOCHECK") {
+        let with_check = if self.eat_word("WITH") {
+            if self.eat_word("CHECK") {
+                true
+            } else if self.eat_word("NOCHECK") {
+                false
+            } else {
                 self.pos = start;
                 return Ok(None);
             }
-        } else if !self.eat_word("NOCHECK") && !self.eat_word("CHECK") {
+        } else if self.eat_word("NOCHECK") {
+            false
+        } else if self.eat_word("CHECK") {
+            true
+        } else {
             self.pos = start;
             return Ok(None);
-        }
+        };
         let _ = self.eat_word("CHECK");
         let rest_start = self.pos;
         let end = self.statement_end(start);
         let rest = self.slice(rest_start, end);
         let text = format!("ALTER TABLE {table} {rest}");
-        let statement = sqlparser_adapter::parse_statement_text(&text, line)?;
+        let mut statement = sqlparser_adapter::parse_statement_text(&text, line)?;
+        if let ir::Statement::AlterTable(alter) = &mut statement {
+            alter.with_check = with_check;
+        }
         self.pos = end;
         Ok(Some(statement))
     }
@@ -1869,6 +1881,7 @@ impl Parser<'_> {
                 value,
             }],
             drops: Vec::new(),
+            with_check: true,
         })))
     }
 

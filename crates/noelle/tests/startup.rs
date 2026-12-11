@@ -35,7 +35,7 @@ fn invalid_schema_exits_nonzero() {
          GO\n\
          CREATE TABLE dbo.bad_table (\n\
          \x20   id int NOT NULL,\n\
-         \x20   label varchar(10) NOT NULL CHECK (label <> '')\n\
+         \x20   doubled int GENERATED ALWAYS AS (id * 2) STORED\n\
          );\n\
          GO\n",
     )
@@ -61,7 +61,7 @@ fn invalid_schema_exits_nonzero() {
         "startup must name the schema line; stderr was:\n{stderr}"
     );
     assert!(
-        stderr.contains("column CHECK"),
+        stderr.contains("generated column"),
         "startup must name the unsupported construct; stderr was:\n{stderr}"
     );
 }

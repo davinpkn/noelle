@@ -12,7 +12,7 @@ use crate::ir;
 
 use super::Database;
 use super::routine::{Routine, RoutineKind, RoutineParameter};
-use super::table::{ForeignKey, Index, KeyConstraint, Table, TableColumn};
+use super::table::{CheckConstraint, ForeignKey, Index, KeyConstraint, Table, TableColumn};
 use super::trigger::{Trigger, TriggerEvents};
 use super::view::View;
 
@@ -23,6 +23,7 @@ pub(crate) fn build_table(create: &ir::CreateTable, line: u32) -> Result<Table, 
     let mut column_primary_key = Vec::new();
     let mut column_uniques = Vec::new();
     let mut column_foreign_keys = Vec::new();
+    let mut column_checks = Vec::new();
     for definition in &create.columns {
         let nullable = definition.nullable.unwrap_or(true);
         let mut column = TableColumn {
@@ -55,6 +56,21 @@ pub(crate) fn build_table(create: &ir::CreateTable, line: u32) -> Result<Table, 
                 referenced_table: reference.table.clone(),
                 referenced_columns: reference.referenced_columns.clone(),
                 on_delete_cascade: reference.on_delete_cascade,
+                on_update_cascade: reference.on_update_cascade,
+            });
+        }
+        for (check_idx, (check_name, expr)) in definition.checks.iter().enumerate() {
+            let check_name = check_name.clone().unwrap_or_else(|| {
+                if check_idx == 0 {
+                    format!("CK_{name}_{}", column.name)
+                } else {
+                    format!("CK_{name}_{}_{}", column.name, check_idx + 1)
+                }
+            });
+            column_checks.push(CheckConstraint {
+                name: check_name,
+                column: Some(column.name.clone()),
+                expr: expr.clone(),
             });
         }
         columns.push(column);
@@ -87,10 +103,19 @@ pub(crate) fn build_table(create: &ir::CreateTable, line: u32) -> Result<Table, 
                     referenced_table: reference.table.clone(),
                     referenced_columns: reference.referenced_columns.clone(),
                     on_delete_cascade: reference.on_delete_cascade,
+                    on_update_cascade: reference.on_update_cascade,
                 });
             }
-            ir::TableConstraintKind::Check(_) => {
-                return Err(EngineError::unsupported("table constraint CHECK", line));
+            ir::TableConstraintKind::Check(expr) => {
+                let check_name = constraint
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("CK_{name}_{}", table.checks.len() + 1));
+                table.checks.push(CheckConstraint {
+                    name: check_name,
+                    column: None,
+                    expr: expr.clone(),
+                });
             }
         }
     }
@@ -126,6 +151,7 @@ pub(crate) fn build_table(create: &ir::CreateTable, line: u32) -> Result<Table, 
     table.primary_key = primary_key;
     table.uniques.extend(column_uniques);
     table.foreign_keys.extend(column_foreign_keys);
+    table.checks.extend(column_checks);
     Ok(table)
 }
 
@@ -307,6 +333,13 @@ fn drop_constraint(table: &mut Table, name: &str, line: u32) -> Result<(), Engin
     if table.foreign_keys.len() != before {
         return Ok(());
     }
+    let before = table.checks.len();
+    table
+        .checks
+        .retain(|constraint| crate::catalog::normalize(&constraint.name) != wanted);
+    if table.checks.len() != before {
+        return Ok(());
+    }
     Err(EngineError::unsupported(
         format!("DROP CONSTRAINT '{name}' that the catalog does not hold"),
         line,
@@ -380,6 +413,17 @@ fn drop_column(table: &mut Table, name: &str, line: u32) -> Result<(), EngineErr
             .cloned()
             .unwrap_or_else(|| table.name.clone());
         return Err(EngineError::dependent_column(&object, &column_name, line));
+    }
+    if let Some(check) = table.checks.iter().find(|check| {
+        check.column.as_deref().is_some_and(|col| {
+            crate::catalog::normalize(col) == crate::catalog::normalize(&column_name)
+        }) || expr_references_column(&check.expr, &column_name)
+    }) {
+        return Err(EngineError::dependent_column(
+            &check.name,
+            &column_name,
+            line,
+        ));
     }
     table.columns.remove(index);
     for row in &mut table.rows {
@@ -461,6 +505,20 @@ fn add_columns(
                 }
             };
             add_constraints(table, &[ir::TableConstraint { name: None, kind }], line)?;
+        }
+        for (check_idx, (check_name, expr)) in column.checks.iter().enumerate() {
+            let check_name = check_name.clone().unwrap_or_else(|| {
+                if check_idx == 0 {
+                    format!("CK_{}_{}", table.name, column.name)
+                } else {
+                    format!("CK_{}_{}_{}", table.name, column.name, check_idx + 1)
+                }
+            });
+            table.checks.push(CheckConstraint {
+                name: check_name,
+                column: Some(column.name.clone()),
+                expr: expr.clone(),
+            });
         }
     }
     Ok(())
@@ -551,13 +609,19 @@ pub(crate) fn add_constraints(
                     referenced_table: reference.table.clone(),
                     referenced_columns: reference.referenced_columns.clone(),
                     on_delete_cascade: reference.on_delete_cascade,
+                    on_update_cascade: reference.on_update_cascade,
                 });
             }
-            ir::TableConstraintKind::Check(_) => {
-                return Err(EngineError::unsupported(
-                    "ALTER TABLE ADD constraint CHECK",
-                    line,
-                ));
+            ir::TableConstraintKind::Check(expr) => {
+                let check_name = constraint
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("CK_{}_{}", table.name, table.checks.len() + 1));
+                table.checks.push(CheckConstraint {
+                    name: check_name,
+                    column: None,
+                    expr: expr.clone(),
+                });
             }
         }
     }
@@ -659,7 +723,13 @@ pub(crate) fn create_trigger(
     let Some(table) = database.object_key(&trigger.table) else {
         return Err(EngineError::invalid_object(&trigger.table, line));
     };
-    if database.table(&table).is_none() {
+    let target_exists = match trigger.timing {
+        ir::TriggerTiming::After => database.table(&table).is_some(),
+        ir::TriggerTiming::InsteadOf => {
+            database.table(&table).is_some() || database.view(&table).is_some()
+        }
+    };
+    if !target_exists {
         return Err(EngineError::invalid_object(&trigger.table, line));
     }
     database.insert_trigger(Trigger {
@@ -740,6 +810,77 @@ fn split_routine_name(
     match schema {
         Some(schema) => split_object_name(&format!("{schema}.{name}"), line),
         None => split_object_name(name, line),
+    }
+}
+
+/// Whether `expr` mentions `column` (case-insensitively, ignoring brackets).
+fn expr_references_column(expr: &ir::Expr, column: &str) -> bool {
+    let target = crate::catalog::normalize(column);
+    match expr {
+        ir::Expr::Identifier(name) => crate::catalog::normalize(name) == target,
+        ir::Expr::CompoundIdentifier(parts) => parts
+            .last()
+            .is_some_and(|name| crate::catalog::normalize(name) == target),
+        ir::Expr::Unary { expr, .. }
+        | ir::Expr::Cast { expr, .. }
+        | ir::Expr::TryCast { expr, .. }
+        | ir::Expr::Convert { expr, .. }
+        | ir::Expr::Collate { expr, .. }
+        | ir::Expr::XmlValue { expr, .. }
+        | ir::Expr::IsNull { expr, .. }
+        | ir::Expr::InSubquery { expr, .. } => expr_references_column(expr, column),
+        ir::Expr::Binary { left, right, .. } => {
+            expr_references_column(left, column) || expr_references_column(right, column)
+        }
+        ir::Expr::Function { args, .. } => {
+            args.iter().any(|arg| expr_references_column(arg, column))
+        }
+        ir::Expr::MethodCall { receiver, args, .. } => {
+            expr_references_column(receiver, column)
+                || args.iter().any(|arg| expr_references_column(arg, column))
+        }
+        ir::Expr::GeographyPoint { lat, lon, srid } => {
+            expr_references_column(lat, column)
+                || expr_references_column(lon, column)
+                || expr_references_column(srid, column)
+        }
+        ir::Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_references_column(expr, column)
+                || expr_references_column(low, column)
+                || expr_references_column(high, column)
+        }
+        ir::Expr::InList { expr, list, .. } => {
+            expr_references_column(expr, column)
+                || list.iter().any(|item| expr_references_column(item, column))
+        }
+        ir::Expr::Like { expr, pattern, .. } => {
+            expr_references_column(expr, column) || expr_references_column(pattern, column)
+        }
+        ir::Expr::Case {
+            operand,
+            conditions,
+            else_result,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|op| expr_references_column(op, column))
+                || conditions.iter().any(|(when, then)| {
+                    expr_references_column(when, column) || expr_references_column(then, column)
+                })
+                || else_result
+                    .as_deref()
+                    .is_some_and(|el| expr_references_column(el, column))
+        }
+        ir::Expr::Literal(_)
+        | ir::Expr::Variable(_)
+        | ir::Expr::Global(_)
+        | ir::Expr::Star
+        | ir::Expr::QualifiedWildcard(_)
+        | ir::Expr::Identity { .. }
+        | ir::Expr::Subquery(_)
+        | ir::Expr::Exists { .. } => false,
     }
 }
 

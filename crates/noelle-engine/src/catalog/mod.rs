@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub use routine::{Routine, RoutineKind, RoutineParameter};
-pub use table::{ForeignKey, Index, KeyConstraint, Table, TableColumn};
+pub use table::{CheckConstraint, ForeignKey, Index, KeyConstraint, Table, TableColumn};
 pub use trigger::{Trigger, TriggerEvent, TriggerEvents};
 pub use view::View;
 
@@ -450,6 +450,25 @@ impl Database {
             .filter(|trigger| {
                 trigger.table == key
                     && trigger.timing == crate::ir::TriggerTiming::After
+                    && !trigger.disabled
+                    && trigger.listens_to(event)
+            })
+            .collect()
+    }
+
+    /// `INSTEAD OF` triggers attached to `target` (a table or view) that listen
+    /// for `event`, ordered by name so firing is deterministic.
+    #[must_use]
+    pub fn instead_of_triggers_for(&self, target: &str, event: TriggerEvent) -> Vec<&Trigger> {
+        let Some(key) = self.object_key(target) else {
+            return Vec::new();
+        };
+        self.triggers
+            .values()
+            .map(Arc::as_ref)
+            .filter(|trigger| {
+                trigger.table == key
+                    && trigger.timing == crate::ir::TriggerTiming::InsteadOf
                     && !trigger.disabled
                     && trigger.listens_to(event)
             })

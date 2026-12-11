@@ -194,6 +194,33 @@ impl EngineError {
         )
     }
 
+    /// Msg 547 — a `CHECK` constraint failed.
+    #[must_use]
+    pub fn check_constraint(
+        statement: &str,
+        constraint: &str,
+        database: &str,
+        table: &str,
+        column: Option<&str>,
+        line: u32,
+    ) -> Self {
+        let column_part = match column {
+            Some(col) => format!(", column '{col}'"),
+            None => String::new(),
+        };
+        Self::new(
+            547,
+            16,
+            0,
+            format!(
+                "The {statement} statement conflicted with the CHECK constraint \
+                 \"{constraint}\". The conflict occurred in database \"{database}\", table \
+                 \"{table}\"{column_part}."
+            ),
+            line,
+        )
+    }
+
     /// Msg 515 — a `NOT NULL` column received `NULL`.
     #[must_use]
     pub fn null_violation(column: &str, table: &str, statement: &str, line: u32) -> Self {
