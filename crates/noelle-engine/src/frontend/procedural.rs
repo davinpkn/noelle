@@ -2918,23 +2918,23 @@ impl Parser<'_> {
             let mut depth = 0_i32;
             let mut eq_idx = None;
             let mut compound_op = None;
-            for i in seg_start..seg_end {
-                if self.tokens[i].is_symbol("(") {
+            for (i, token) in self.tokens.iter().enumerate().take(seg_end).skip(seg_start) {
+                if token.is_symbol("(") {
                     depth += 1;
-                } else if self.tokens[i].is_symbol(")") {
+                } else if token.is_symbol(")") {
                     depth = (depth - 1).max(0);
                 } else if depth == 0 {
-                    if self.tokens[i].is_symbol("=") {
+                    if token.is_symbol("=") {
                         eq_idx = Some(i);
                         break;
                     }
-                    let op = if self.tokens[i].is_symbol("+=") {
+                    let op = if token.is_symbol("+=") {
                         Some(ir::BinaryOp::Add)
-                    } else if self.tokens[i].is_symbol("-=") {
+                    } else if token.is_symbol("-=") {
                         Some(ir::BinaryOp::Subtract)
-                    } else if self.tokens[i].is_symbol("*=") {
+                    } else if token.is_symbol("*=") {
                         Some(ir::BinaryOp::Multiply)
-                    } else if self.tokens[i].is_symbol("/=") {
+                    } else if token.is_symbol("/=") {
                         Some(ir::BinaryOp::Divide)
                     } else {
                         None
@@ -3090,12 +3090,12 @@ impl Parser<'_> {
         let mut result = Vec::new();
         let mut depth = 0_i32;
         let mut seg_start = start;
-        for i in start..end {
-            if self.tokens[i].is_symbol("(") {
+        for (i, token) in self.tokens.iter().enumerate().take(end).skip(start) {
+            if token.is_symbol("(") {
                 depth += 1;
-            } else if self.tokens[i].is_symbol(")") {
+            } else if token.is_symbol(")") {
                 depth = (depth - 1).max(0);
-            } else if depth == 0 && self.tokens[i].is_symbol(",") {
+            } else if depth == 0 && token.is_symbol(",") {
                 result.push((seg_start, i));
                 seg_start = i + 1;
             }
