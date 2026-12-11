@@ -1,0 +1,26 @@
+{
+  "schema": "schema.sql",
+  "checks": [
+    {
+      "name": "category_totals",
+      "sql": "SELECT category_id, COUNT(*) AS items, SUM(quantity) AS total FROM dbo.acceptance_item GROUP BY category_id ORDER BY category_id",
+      "rows": 2,
+      "columns": ["category_id", "items", "total"],
+      "values": [["1", "2", "5"], ["2", "1", "5"]]
+    },
+    {
+      "name": "join_names",
+      "sql": "SELECT i.item_name, c.category_code FROM dbo.acceptance_item i JOIN dbo.acceptance_category c ON c.category_id = i.category_id ORDER BY i.item_name",
+      "rows": 3,
+      "columns": ["item_name", "category_code"],
+      "values": [["alpha", "a"], ["beta", "a"], ["gamma", "b"]]
+    }
+  ],
+  "sequence": {
+    "procedure": "dbo.acceptance_bump",
+    "parameter": "quantity",
+    "quantity": 7,
+    "start": 10,
+    "column": "sequence"
+  }
+}

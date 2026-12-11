@@ -1,0 +1,12 @@
+.git
+.github
+.direnv
+target
+result
+coverage
+fuzz
+docs
+tests/interop/node_modules
+*.log
+*.profraw
+*.profdata

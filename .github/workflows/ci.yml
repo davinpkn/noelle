@@ -1,0 +1,164 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo nextest run --workspace --all-features
+      - name: Run tedious interop smoke test
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/interop/package-lock.json
+      - run: npm ci
+        working-directory: tests/interop
+      - name: Drive noelle with tedious
+        shell: bash
+        run: |
+          cargo build -p noelle --bin noelle
+          ./target/debug/noelle serve --host 127.0.0.1 --port 14330 --database demo &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if nc -z 127.0.0.1 14330 2>/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          NOELLE_HOST=127.0.0.1 NOELLE_PORT=14330 NOELLE_DATABASE=demo node tests/interop/run.js
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  machete:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-machete
+      - run: cargo machete
+
+  geiger:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-geiger
+      # cargo-geiger needs a package, not the virtual workspace; the binary
+      # crate pulls in every other noelle crate.
+      - run: cargo geiger --all-features --output-format Json > "$GITHUB_WORKSPACE/geiger.json"
+        working-directory: crates/noelle
+      - name: Fail if a noelle crate contains unsafe code
+        run: |
+          jq -e '
+            [.packages[]
+              | select(.package.id.name | startswith("noelle"))
+              | .unsafety.used
+              | (.functions.unsafe_ + .exprs.unsafe_ + .item_impls.unsafe_
+                 + .item_traits.unsafe_ + .methods.unsafe_)] | add == 0
+          ' geiger.json
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov,nextest
+      - uses: Swatinem/rust-cache@v2
+      # nextest, like the `test` job: the server's activity registries
+      # (`sys.dm_exec_requests`, `sys.dm_exec_sessions`) are process-wide, one
+      # server per process, so tests that read them need a process each.
+      - run: cargo llvm-cov nextest --workspace --all-features --lcov --output-path lcov.info
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: lcov.info
+
+  fuzz:
+    # Smoke-fuzz each target for a minute on manual runs.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      # The prebuilt cargo-fuzz is a static musl binary and would default to
+      # its own target, where the sanitizer cannot link.
+      - run: |
+          for target in tds_message prelogin login7 sql_batch; do
+            cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$target" -- -max_total_time=60 -rss_limit_mb=4096
+          done

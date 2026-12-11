@@ -1,0 +1,24 @@
+[package]
+name = "noelle-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+description = "SQL Server type system shared by the noelle engine and TDS codec"
+
+[dependencies]
+chrono.workspace = true
+rust_decimal.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

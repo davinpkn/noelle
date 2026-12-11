@@ -1,0 +1,12 @@
+{
+  "name": "noelle-interop",
+  "private": true,
+  "license": "(MIT OR Apache-2.0)",
+  "description": "Drive noelle with a real TDS client (tedious, TDS 7.4)",
+  "scripts": {
+    "start": "node run.js"
+  },
+  "dependencies": {
+    "tedious": "^19.2.2"
+  }
+}

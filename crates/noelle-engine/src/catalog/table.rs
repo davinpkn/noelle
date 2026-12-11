@@ -1,0 +1,398 @@
+//! Base tables and their declared shape.
+//!
+//! A [`Table`] carries everything the schema script declared: the column list
+//! with declared types and nullability, identity columns, defaults, keys and
+//! indexes. Rows are stored inline; there is no storage engine behind them.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use noelle_types::{Column, SqlType, SqlValue};
+
+use crate::ir::{Expr, Identity};
+
+/// One declared column.
+#[derive(Debug, Clone)]
+pub struct TableColumn {
+    pub name: String,
+    pub data_type: SqlType,
+    pub nullable: bool,
+    pub identity: Option<Identity>,
+    /// The `DEFAULT` expression, unevaluated until a row omits the column.
+    pub default: Option<Expr>,
+    /// The name given by `CONSTRAINT <name> DEFAULT …`, which `ALTER TABLE …
+    /// DROP CONSTRAINT` addresses.
+    pub default_constraint: Option<String>,
+}
+
+impl TableColumn {
+    #[must_use]
+    pub fn new(name: impl Into<String>, data_type: SqlType, nullable: bool) -> Self {
+        Self {
+            name: name.into(),
+            data_type,
+            nullable,
+            identity: None,
+            default: None,
+            default_constraint: None,
+        }
+    }
+
+    #[must_use]
+    pub fn not_null(name: impl Into<String>, data_type: SqlType) -> Self {
+        Self::new(name, data_type, false)
+    }
+
+    #[must_use]
+    pub fn nullable(name: impl Into<String>, data_type: SqlType) -> Self {
+        Self::new(name, data_type, true)
+    }
+
+    #[must_use]
+    pub fn with_identity(mut self, identity: Identity) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    #[must_use]
+    pub fn with_default(mut self, default: Expr) -> Self {
+        self.default = Some(default);
+        self
+    }
+
+    /// The column as the wire protocol advertises it.
+    #[must_use]
+    pub fn result_column(&self) -> Column {
+        Column::new(self.name.clone(), self.data_type, self.nullable)
+    }
+}
+
+/// A primary-key or unique constraint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyConstraint {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+}
+
+impl KeyConstraint {
+    #[must_use]
+    pub fn new<N, C>(name: N, columns: C) -> Self
+    where
+        N: Into<String>,
+        C: IntoIterator,
+        C::Item: Into<String>,
+    {
+        Self {
+            name: Some(name.into()),
+            columns: columns.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// A foreign-key constraint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKey {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+    pub referenced_table: String,
+    pub referenced_columns: Vec<String>,
+    /// `ON DELETE CASCADE`: the parent delete removes the child rows.
+    pub on_delete_cascade: bool,
+}
+
+impl ForeignKey {
+    #[must_use]
+    pub fn new<N, C, T, R>(name: N, columns: C, referenced_table: T, referenced_columns: R) -> Self
+    where
+        N: Into<String>,
+        C: IntoIterator,
+        C::Item: Into<String>,
+        T: Into<String>,
+        R: IntoIterator,
+        R::Item: Into<String>,
+    {
+        Self {
+            name: Some(name.into()),
+            columns: columns.into_iter().map(Into::into).collect(),
+            referenced_table: referenced_table.into(),
+            referenced_columns: referenced_columns.into_iter().map(Into::into).collect(),
+            on_delete_cascade: false,
+        }
+    }
+}
+
+/// A secondary index declared with `CREATE INDEX`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Index {
+    pub name: String,
+    pub columns: Vec<String>,
+    /// Covering columns from `INCLUDE (…)`, not part of the key.
+    pub include: Vec<String>,
+    pub unique: bool,
+    /// `WHERE <predicate>` from a filtered index. Stored as catalog metadata:
+    /// the simulator keeps one row list per table, so the predicate does not
+    /// change which rows exist.
+    pub filter: Option<Expr>,
+}
+
+/// A table and its rows.
+#[derive(Debug, Clone)]
+pub struct Table {
+    pub schema: String,
+    pub name: String,
+    pub columns: Vec<TableColumn>,
+    pub rows: Vec<Vec<SqlValue>>,
+    pub primary_key: Option<KeyConstraint>,
+    pub uniques: Vec<KeyConstraint>,
+    pub foreign_keys: Vec<ForeignKey>,
+    pub indexes: Vec<Index>,
+    /// Constraints disabled with `ALTER TABLE … NOCHECK CONSTRAINT`; `"*"` is
+    /// the `ALL` form. SQL Server stops enforcing them until they are enabled
+    /// again.
+    disabled_constraints: BTreeSet<String>,
+    /// Next value per identity column, keyed by column position.
+    identity_next: BTreeMap<usize, i64>,
+    /// Whether the identity has handed out (or observed) a value since the
+    /// table was created or truncated. `DBCC CHECKIDENT … RESEED n` on an
+    /// unused identity makes `n` itself the next value, as SQL Server does.
+    identity_used: bool,
+}
+
+impl Table {
+    #[must_use]
+    pub fn new(
+        schema: impl Into<String>,
+        name: impl Into<String>,
+        columns: Vec<TableColumn>,
+    ) -> Self {
+        Self {
+            schema: schema.into(),
+            name: name.into(),
+            columns,
+            rows: Vec::new(),
+            primary_key: None,
+            uniques: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            disabled_constraints: BTreeSet::new(),
+            identity_next: BTreeMap::new(),
+            identity_used: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_primary_key(mut self, constraint: KeyConstraint) -> Self {
+        self.primary_key = Some(constraint);
+        self
+    }
+
+    #[must_use]
+    pub fn with_unique(mut self, constraint: KeyConstraint) -> Self {
+        self.uniques.push(constraint);
+        self
+    }
+
+    #[must_use]
+    pub fn with_foreign_key(mut self, constraint: ForeignKey) -> Self {
+        self.foreign_keys.push(constraint);
+        self
+    }
+
+    /// `schema.name`, as the catalog stores and reports it.
+    #[must_use]
+    pub fn qualified_name(&self) -> String {
+        format!("{}.{}", self.schema, self.name)
+    }
+
+    #[must_use]
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        let name = name.trim_matches(|character| character == '[' || character == ']');
+        self.columns
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case(name))
+    }
+
+    #[must_use]
+    pub fn column(&self, index: usize) -> Option<&TableColumn> {
+        self.columns.get(index)
+    }
+
+    /// Turns foreign-key enforcement off for `name`, or for every constraint
+    /// when `name` is `None` (`NOCHECK CONSTRAINT ALL`).
+    pub fn disable_constraints(&mut self, name: Option<&str>) {
+        let key = name.map_or_else(|| "*".to_owned(), constraint_key);
+        self.disabled_constraints.insert(key);
+    }
+
+    /// Re-enables the constraints disabled by [`Table::disable_constraints`].
+    /// SQL Server validates existing rows only for the `WITH CHECK` spelling;
+    /// the `WITH NOCHECK` spelling enables enforcement without a scan.
+    pub fn enable_constraints(&mut self, name: Option<&str>) {
+        match name {
+            Some(name) => {
+                self.disabled_constraints.remove(&constraint_key(name));
+            }
+            None => self.disabled_constraints.clear(),
+        }
+    }
+
+    /// Whether `name`, or every constraint when `name` is `None`, is off.
+    #[must_use]
+    pub fn constraints_disabled(&self, name: Option<&str>) -> bool {
+        self.disabled_constraints.contains("*")
+            || name.is_some_and(|name| self.disabled_constraints.contains(&constraint_key(name)))
+    }
+
+    /// The single identity column, if the table declares one.
+    #[must_use]
+    pub fn identity_column(&self) -> Option<usize> {
+        self.columns
+            .iter()
+            .position(|column| column.identity.is_some())
+    }
+
+    /// Resets `IDENTITY` to its seed, which is what `TRUNCATE` and
+    /// `DBCC CHECKIDENT(table, RESEED)` do.
+    pub fn reset_identity(&mut self) {
+        let Some(index) = self.identity_column() else {
+            return;
+        };
+        let seed = self.columns[index]
+            .identity
+            .map_or(1, |identity| identity.seed);
+        self.identity_next.insert(index, seed);
+        self.identity_used = false;
+    }
+
+    /// Assigns the next value for an identity column and advances the seed.
+    ///
+    /// Returns `None` when the column is not an identity.
+    pub fn next_identity(&mut self, index: usize) -> Option<i64> {
+        let identity = self.columns.get(index)?.identity?;
+        if !self.identity_next.contains_key(&index) {
+            // Explicit `IDENTITY_INSERT` values move the generator past them,
+            // as SQL Server does; an empty table starts at the declared seed.
+            let highest = self
+                .rows
+                .iter()
+                .filter_map(|row| row.get(index))
+                .filter_map(Self::integer_value)
+                .max();
+            let next = highest.map_or(identity.seed, |value| {
+                value.saturating_add(identity.increment)
+            });
+            self.identity_next.insert(index, next);
+        }
+        let next = self.identity_next.get_mut(&index)?;
+        let value = *next;
+        *next = next.saturating_add(identity.increment);
+        self.identity_used = true;
+        Some(value)
+    }
+
+    /// The integer an identity column holds, if it is numeric.
+    fn integer_value(value: &SqlValue) -> Option<i64> {
+        match value {
+            SqlValue::TinyInt(value) => Some(i64::from(*value)),
+            SqlValue::SmallInt(value) => Some(i64::from(*value)),
+            SqlValue::Int(value) => Some(i64::from(*value)),
+            SqlValue::BigInt(value) => Some(*value),
+            SqlValue::Decimal(value) => value.to_string().parse::<i64>().ok(),
+            _ => None,
+        }
+    }
+
+    /// `DBCC CHECKIDENT … RESEED`: the next generated value is one increment
+    /// past `current`, or `current` itself when the identity has not been used
+    /// since the table was created or truncated.
+    pub fn reseed_identity(&mut self, current: Option<i64>) {
+        let Some(index) = self.identity_column() else {
+            return;
+        };
+        // `DBCC CHECKIDENT(table)` without a value moves the current identity
+        // up to the column's highest value when it is behind, and never down.
+        let Some(value) = current else {
+            let Some(identity) = self.columns[index].identity else {
+                return;
+            };
+            let highest = self
+                .rows
+                .iter()
+                .filter_map(|row| row.get(index))
+                .filter_map(Self::integer_value)
+                .max();
+            if let Some(highest) = highest {
+                let next = highest.saturating_add(identity.increment);
+                let current = self.identity_next.entry(index).or_insert(identity.seed);
+                if *current < next {
+                    *current = next;
+                }
+                self.identity_used = true;
+            }
+            return;
+        };
+        let increment = self.columns[index]
+            .identity
+            .map_or(1, |identity| identity.increment);
+        let used = self.identity_used || !self.rows.is_empty();
+        let next = if used {
+            value.saturating_add(increment)
+        } else {
+            value
+        };
+        self.identity_next.insert(index, next);
+    }
+
+    /// The current identity value, for `DBCC CHECKIDENT` without `RESEED`.
+    #[must_use]
+    pub fn current_identity(&self, index: usize) -> Option<i64> {
+        let identity = self.columns.get(index)?.identity?;
+        let next = self
+            .identity_next
+            .get(&index)
+            .copied()
+            .unwrap_or(identity.seed);
+        // An unused identity reports the value its first insert will get.
+        if !self.identity_used && self.rows.is_empty() {
+            return Some(next);
+        }
+        Some(next.saturating_sub(identity.increment))
+    }
+
+    /// Moves the identity sequence past a value inserted under
+    /// `SET IDENTITY_INSERT … ON`, so later generated values stay unique.
+    pub fn observe_identity(&mut self, index: usize, value: i64) {
+        let Some(identity) = self.columns.get(index).and_then(|column| column.identity) else {
+            return;
+        };
+        let next = self.identity_next.entry(index).or_insert(identity.seed);
+        let candidate = value.saturating_add(identity.increment);
+        if candidate > *next {
+            *next = candidate;
+        }
+        self.identity_used = true;
+    }
+
+    /// The column shapes a `SELECT` advertises before any row is produced.
+    #[must_use]
+    pub fn result_columns(&self) -> Vec<Column> {
+        self.columns
+            .iter()
+            .map(TableColumn::result_column)
+            .collect()
+    }
+
+    pub fn push_row(&mut self, row: Vec<SqlValue>) {
+        debug_assert_eq!(
+            row.len(),
+            self.columns.len(),
+            "row arity must match the table columns"
+        );
+        self.rows.push(row);
+    }
+}
+
+/// Case-insensitive key for a constraint name.
+fn constraint_key(name: &str) -> String {
+    name.trim_matches(|character| character == '[' || character == ']')
+        .to_ascii_lowercase()
+}

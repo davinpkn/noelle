@@ -1,0 +1,39 @@
+# cargo-deny configuration. Run with `cargo deny check`.
+# Docs: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+# Permissive-only. Anything else needs an explicit decision recorded here.
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-3-Clause",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+]
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+# `workspace = true` dependencies are path-inherited, not registry wildcards;
+# the policy still denies a literal `*` requirement.
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+  # no network client stacks in a database simulator
+  { name = "reqwest" },
+  { name = "hyper" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

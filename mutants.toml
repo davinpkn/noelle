@@ -1,0 +1,14 @@
+# cargo-mutants configuration.
+# Docs: https://mutants.rs/
+exclude_globs = [
+  "crates/*/tests/**",
+  "fuzz/**",
+  "docs/**",
+  "schema/**",
+]
+exclude_re = [
+  # Wire-format constants and be/le conversions are exercised by the round-trip
+  # property tests; mutating a single magic byte only duplicates them.
+  "^pub const ",
+]
+timeout_multiplier = 2.0

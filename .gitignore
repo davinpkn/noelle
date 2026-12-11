@@ -1,0 +1,16 @@
+/target
+/result
+/.direnv
+/coverage
+*.profraw
+*.profdata
+*.log
+fuzz/artifacts
+fuzz/corpus
+fuzz/target
+schema/generated
+
+tests/interop/node_modules
+
+.suite-logs/
+.external/

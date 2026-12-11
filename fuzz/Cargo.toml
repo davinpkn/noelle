@@ -1,0 +1,46 @@
+[package]
+name = "noelle-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+noelle-engine = { path = "../crates/noelle-engine" }
+noelle-tds = { path = "../crates/noelle-tds" }
+
+[workspace]
+
+[[bin]]
+name = "tds_message"
+path = "fuzz_targets/tds_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prelogin"
+path = "fuzz_targets/prelogin.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "login7"
+path = "fuzz_targets/login7.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql_batch"
+path = "fuzz_targets/sql_batch.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1

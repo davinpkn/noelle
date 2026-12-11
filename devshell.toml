@@ -1,0 +1,91 @@
+# noelle — Nix devshell
+#
+# Enter with `nix develop` (or `direnv allow` once direnv + nix-direnv are on
+# PATH). The Rust toolchain is injected by flake.nix from rust-toolchain.toml;
+# everything below is tooling that does not need to match the compiler.
+
+[devshell]
+name = "noelle"
+motd = """
+  noelle, a fast, ARM-ready, in-memory SQL Server-compatible database for tests
+
+  just check      fmt + clippy + tests
+  just test       cargo nextest
+  just fuzz       cargo fuzz (nightly, short run)
+  just coverage   cargo llvm-cov
+  just mutants    cargo mutants
+"""
+
+packages = [
+  "cargo-audit",
+  "cargo-bloat",
+  "cargo-deny",
+  "cargo-fuzz",
+  "cargo-geiger",
+  "cargo-machete",
+  "cargo-mutants",
+  "cargo-nextest",
+  "cargo-llvm-cov",
+  "just",
+  "jq",
+  "nixpkgs-fmt",
+  "nodejs_22",
+  "taplo",
+]
+
+[[env]]
+name = "RUST_BACKTRACE"
+value = "1"
+
+[[env]]
+name = "RUST_LOG"
+value = "info,noelle=debug"
+
+[[env]]
+name = "CARGO_TERM_COLOR"
+value = "always"
+
+[[commands]]
+package = "cargo-nextest"
+category = "test"
+help = "Run the test suite"
+
+[[commands]]
+package = "cargo-llvm-cov"
+category = "test"
+help = "Line/branch coverage"
+
+[[commands]]
+package = "cargo-mutants"
+category = "test"
+help = "Mutation testing"
+
+[[commands]]
+package = "cargo-fuzz"
+category = "test"
+help = "Coverage-guided fuzzing (needs the nightly toolchain)"
+
+[[commands]]
+package = "cargo-deny"
+category = "audit"
+help = "Licenses, advisories, bans and sources"
+
+[[commands]]
+package = "cargo-audit"
+category = "audit"
+help = "RustSec advisory database"
+
+[[commands]]
+package = "cargo-machete"
+category = "audit"
+help = "Unused dependencies"
+
+[[commands]]
+package = "cargo-geiger"
+category = "audit"
+help = "Unsafe-code census (must report 0 for noelle crates)"
+
+[[commands]]
+package = "cargo-bloat"
+category = "audit"
+help = "Binary size attribution"

@@ -1,0 +1,30 @@
+[package]
+name = "noelle-tds"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+description = "TDS 7.4 wire protocol codec for noelle"
+
+[dependencies]
+bitflags.workspace = true
+chrono.workspace = true
+encoding_rs = "0.8"
+noelle-types.workspace = true
+rust_decimal.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
