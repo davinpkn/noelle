@@ -7,7 +7,9 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice (no vulnerability); migration to jiff/time tracked separately" },
+]
 
 [licenses]
 version = 2

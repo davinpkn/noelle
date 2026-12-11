@@ -2330,8 +2330,7 @@ impl Parser<'_> {
     /// `FOR READ ONLY` suffix is the cursor clause, not part of the query.
     fn cursor_query_end(&self, start: usize, end: usize) -> usize {
         let mut depth = 0_i32;
-        for index in start..end {
-            let token = &self.tokens[index];
+        for (index, token) in self.tokens.iter().enumerate().take(end).skip(start) {
             if token.is_symbol("(") {
                 depth += 1;
             } else if token.is_symbol(")") {
@@ -2542,8 +2541,7 @@ impl Parser<'_> {
     /// The index of the first `word` at parenthesis depth 0 in `start..end`.
     fn top_level_word(&self, start: usize, end: usize, words: &[&str]) -> Option<usize> {
         let mut depth = 0_i32;
-        for index in start..end {
-            let token = &self.tokens[index];
+        for (index, token) in self.tokens.iter().enumerate().take(end).skip(start) {
             if token.is_symbol("(") {
                 depth += 1;
             } else if token.is_symbol(")") {
@@ -2619,8 +2617,7 @@ impl Parser<'_> {
     ) -> Result<Option<(usize, ir::Expr, Option<ir::Fetch>)>, EngineError> {
         let mut depth = 0_i32;
         let mut offset_index = None;
-        for index in start..end {
-            let token = &self.tokens[index];
+        for (index, token) in self.tokens.iter().enumerate().take(end).skip(start) {
             if token.is_symbol("(") {
                 depth += 1;
             } else if token.is_symbol(")") {
