@@ -711,10 +711,14 @@ impl Parser<'_> {
         }
         let start = self.pos;
         self.expect_word("DROP")?;
-        if !self.eat_word("TRIGGER") {
+        let object = if self.eat_word("TRIGGER") {
+            ir::DropObject::Trigger
+        } else if self.eat_word("SEQUENCE") {
+            ir::DropObject::Sequence
+        } else {
             self.pos = start;
             return self.parse_general();
-        }
+        };
         let if_exists = self.eat_word("IF") && self.eat_word("EXISTS");
         let mut names = Vec::new();
         loop {
@@ -724,7 +728,7 @@ impl Parser<'_> {
             }
         }
         Ok(ir::Statement::Drop(ir::Drop {
-            object: ir::DropObject::Trigger,
+            object,
             if_exists,
             names,
         }))
@@ -1632,6 +1636,12 @@ impl Parser<'_> {
                 ir::Statement::CreateTrigger(trigger)
             });
         }
+        if self.current_is_word("SEQUENCE") && !alter {
+            self.pos += 1;
+            return Ok(ir::Statement::CreateSequence(
+                self.parse_create_sequence(line)?,
+            ));
+        }
         if alter {
             return Err(EngineError::unsupported("CREATE OR ALTER", line));
         }
@@ -1687,9 +1697,19 @@ impl Parser<'_> {
             let procedure = self.parse_procedure(true, line)?;
             return Ok(ir::Statement::AlterProcedure(procedure));
         }
+        if self.current_is_word("FUNCTION") {
+            self.pos += 1;
+            return Ok(ir::Statement::CreateFunction(self.parse_function(line)?));
+        }
         if self.current_is_word("TRIGGER") {
             self.pos += 1;
             return Ok(ir::Statement::AlterTrigger(self.parse_trigger(line)?));
+        }
+        if self.current_is_word("SEQUENCE") {
+            self.pos += 1;
+            return Ok(ir::Statement::AlterSequence(
+                self.parse_alter_sequence(line)?,
+            ));
         }
         // `ALTER TABLE … ADD CONSTRAINT <name> DEFAULT <value> FOR <column>`
         // is not in `sqlparser`'s grammar, so it is read here.
@@ -2117,6 +2137,202 @@ impl Parser<'_> {
             delete,
             body,
         })
+    }
+
+    /// Parses `CREATE SEQUENCE [schema.]name [AS <int_type>] [START WITH n]
+    /// [INCREMENT BY n] [MINVALUE n | NO MINVALUE] [MAXVALUE n | NO MAXVALUE]
+    /// [CYCLE | NO CYCLE] [CACHE [n] | NO CACHE]`.
+    fn parse_create_sequence(&mut self, line: u32) -> Result<ir::CreateSequence, EngineError> {
+        let name = self.parse_object_name()?;
+        let mut data_type = None;
+        let mut start_with = None;
+        let mut increment_by = None;
+        let mut min_value = None;
+        let mut max_value = None;
+        let mut cycle = None;
+        let mut cache = None;
+
+        while !self.at_end() {
+            if self.current().is_some_and(|token| token.is_symbol(";")) {
+                break;
+            }
+            if self.eat_word("AS") {
+                let type_start = self.pos;
+                if self.at_end() {
+                    return Err(EngineError::syntax(
+                        "CREATE SEQUENCE AS requires a data type",
+                        line,
+                    ));
+                }
+                self.pos += 1;
+                // Handle optional type precision e.g. `DECIMAL(10, 0)`.
+                if self.current().is_some_and(|token| token.is_symbol("(")) {
+                    let mut depth = 0_i32;
+                    while let Some(token) = self.current() {
+                        if token.is_symbol("(") {
+                            depth += 1;
+                        } else if token.is_symbol(")") {
+                            depth -= 1;
+                            self.pos += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                data_type = Some(sqlparser_adapter::parse_data_type_text(
+                    self.slice(type_start, self.pos),
+                    line,
+                )?);
+            } else if self.eat_word("START") {
+                let _ = self.eat_word("WITH");
+                start_with = Some(self.parse_signed_i128(line)?);
+            } else if self.eat_word("INCREMENT") {
+                let _ = self.eat_word("BY");
+                increment_by = Some(self.parse_signed_i128(line)?);
+            } else if self.eat_word("MINVALUE") {
+                min_value = Some(Some(self.parse_signed_i128(line)?));
+            } else if self.eat_word("MAXVALUE") {
+                max_value = Some(Some(self.parse_signed_i128(line)?));
+            } else if self.eat_word("CYCLE") {
+                cycle = Some(true);
+            } else if self.eat_word("CACHE") {
+                cache = Some(true);
+                if self.current_is_signed_integer() {
+                    let _ = self.parse_signed_i128(line)?;
+                }
+            } else if self.eat_word("NO") {
+                if self.eat_word("MINVALUE") {
+                    min_value = Some(None);
+                } else if self.eat_word("MAXVALUE") {
+                    max_value = Some(None);
+                } else if self.eat_word("CYCLE") {
+                    cycle = Some(false);
+                } else if self.eat_word("CACHE") {
+                    cache = Some(false);
+                } else {
+                    return Err(EngineError::syntax(
+                        "Invalid NO option in CREATE SEQUENCE",
+                        self.line(),
+                    ));
+                }
+            } else {
+                break;
+            }
+        }
+
+        Ok(ir::CreateSequence {
+            name,
+            data_type,
+            start_with,
+            increment_by,
+            min_value,
+            max_value,
+            cycle,
+            cache,
+        })
+    }
+
+    /// Parses `ALTER SEQUENCE [schema.]name [RESTART [WITH n]] [INCREMENT BY n]
+    /// [MINVALUE n | NO MINVALUE] [MAXVALUE n | NO MAXVALUE] [CYCLE | NO CYCLE]
+    /// [CACHE [n] | NO CACHE]`.
+    fn parse_alter_sequence(&mut self, line: u32) -> Result<ir::AlterSequence, EngineError> {
+        let name = self.parse_object_name()?;
+        let mut restart = None;
+        let mut increment_by = None;
+        let mut min_value = None;
+        let mut max_value = None;
+        let mut cycle = None;
+        let mut cache = None;
+
+        while !self.at_end() {
+            if self.current().is_some_and(|token| token.is_symbol(";")) {
+                break;
+            }
+            if self.eat_word("RESTART") {
+                if self.eat_word("WITH") {
+                    restart = Some(Some(self.parse_signed_i128(line)?));
+                } else {
+                    restart = Some(None);
+                }
+            } else if self.eat_word("INCREMENT") {
+                let _ = self.eat_word("BY");
+                increment_by = Some(self.parse_signed_i128(line)?);
+            } else if self.eat_word("MINVALUE") {
+                min_value = Some(Some(self.parse_signed_i128(line)?));
+            } else if self.eat_word("MAXVALUE") {
+                max_value = Some(Some(self.parse_signed_i128(line)?));
+            } else if self.eat_word("CYCLE") {
+                cycle = Some(true);
+            } else if self.eat_word("CACHE") {
+                cache = Some(true);
+                if self.current_is_signed_integer() {
+                    let _ = self.parse_signed_i128(line)?;
+                }
+            } else if self.eat_word("NO") {
+                if self.eat_word("MINVALUE") {
+                    min_value = Some(None);
+                } else if self.eat_word("MAXVALUE") {
+                    max_value = Some(None);
+                } else if self.eat_word("CYCLE") {
+                    cycle = Some(false);
+                } else if self.eat_word("CACHE") {
+                    cache = Some(false);
+                } else {
+                    return Err(EngineError::syntax(
+                        "Invalid NO option in ALTER SEQUENCE",
+                        self.line(),
+                    ));
+                }
+            } else {
+                break;
+            }
+        }
+
+        Ok(ir::AlterSequence {
+            name,
+            restart,
+            increment_by,
+            min_value,
+            max_value,
+            cycle,
+            cache,
+        })
+    }
+
+    fn current_is_signed_integer(&self) -> bool {
+        let mut idx = self.pos;
+        if self
+            .tokens
+            .get(idx)
+            .is_some_and(|token| token.is_symbol("-") || token.is_symbol("+"))
+        {
+            idx += 1;
+        }
+        self.tokens.get(idx).is_some_and(|token| {
+            let text = &self.source[token.start..token.end];
+            !text.is_empty() && text.chars().all(|c| c.is_ascii_digit())
+        })
+    }
+
+    fn parse_signed_i128(&mut self, line: u32) -> Result<i128, EngineError> {
+        let negative = if self.eat_symbol("-") {
+            true
+        } else {
+            let _ = self.eat_symbol("+");
+            false
+        };
+        let Some(token) = self.current() else {
+            return Err(EngineError::syntax("Expected integer literal", line));
+        };
+        let text = self.source[token.start..token.end].to_owned();
+        self.pos += 1;
+        let signed = if negative { format!("-{text}") } else { text };
+        signed
+            .parse::<i128>()
+            .map_err(|_| EngineError::syntax(format!("Invalid integer literal '{signed}'"), line))
     }
 
     fn parse_parameters(

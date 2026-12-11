@@ -31,6 +31,7 @@ pub fn source(database: &Database, name: &str) -> Option<Table> {
         "sys.extended_properties" => Some(extended_properties()),
         "sys.columns" => Some(columns(database)),
         "sys.parameters" => Some(parameters(database)),
+        "sys.sequences" => Some(sequences(database)),
         "sys.types" => Some(types(database)),
         "information_schema.tables" => Some(information_schema_tables(database)),
         "information_schema.columns" => Some(information_schema_columns(database)),
@@ -130,6 +131,26 @@ fn all_objects(database: &Database) -> Table {
             SqlValue::String(routine.name.clone()),
             SqlValue::String("P ".to_owned()),
             SqlValue::String("SQL_STORED_PROCEDURE".to_owned()),
+            SqlValue::Int(1),
+        ]);
+        next = next.saturating_add(1);
+    }
+    for trigger in database.triggers() {
+        table.push_row(vec![
+            SqlValue::Int(next),
+            SqlValue::String(trigger.name.clone()),
+            SqlValue::String("TR".to_owned()),
+            SqlValue::String("SQL_TRIGGER".to_owned()),
+            SqlValue::Int(1),
+        ]);
+        next = next.saturating_add(1);
+    }
+    for sequence in database.sequences() {
+        table.push_row(vec![
+            SqlValue::Int(next),
+            SqlValue::String(sequence.name.clone()),
+            SqlValue::String("SO".to_owned()),
+            SqlValue::String("SEQUENCE_OBJECT".to_owned()),
             SqlValue::Int(1),
         ]);
         next = next.saturating_add(1);
@@ -267,6 +288,12 @@ pub fn object_id(database: &Database, name: &str) -> Option<i32> {
         }
         next = next.saturating_add(1);
     }
+    for sequence in database.sequences() {
+        if normalize(&sequence.name) == wanted {
+            return Some(next);
+        }
+        next = next.saturating_add(1);
+    }
     None
 }
 
@@ -299,7 +326,63 @@ pub fn object_name(database: &Database, object_id: i32) -> Option<String> {
         }
         next += 1;
     }
+    for sequence in database.sequences() {
+        if next == wanted {
+            return Some(sequence.name.clone());
+        }
+        next += 1;
+    }
     None
+}
+
+fn sequences(database: &Database) -> Table {
+    let mut table = Table::new(
+        "sys",
+        "sequences",
+        vec![
+            TableColumn::not_null("name", sysname()),
+            TableColumn::not_null("object_id", SqlType::Int),
+            TableColumn::not_null("schema_id", SqlType::Int),
+            TableColumn::not_null("type", SqlType::Char { length: 2 }),
+            TableColumn::not_null("type_desc", SqlType::NVarChar { length: 60 }),
+            TableColumn::not_null("start_value", SqlType::BigInt),
+            TableColumn::not_null("increment", SqlType::BigInt),
+            TableColumn::not_null("minimum_value", SqlType::BigInt),
+            TableColumn::not_null("maximum_value", SqlType::BigInt),
+            TableColumn::not_null("is_cycling", SqlType::Bit),
+            TableColumn::not_null("is_cached", SqlType::Bit),
+            TableColumn::not_null("current_value", SqlType::BigInt),
+            TableColumn::not_null("is_exhausted", SqlType::Bit),
+            TableColumn::not_null("system_type_id", SqlType::TinyInt),
+            TableColumn::not_null("user_type_id", SqlType::Int),
+        ],
+    );
+    let base = database.tables.len()
+        + database.views.len()
+        + database.routines.len()
+        + database.triggers.len();
+    for (index, sequence) in database.sequences().enumerate() {
+        let object_id = i32::try_from(base + index + 1).unwrap_or(i32::MAX);
+        let shape = TypeShape::of(sequence.data_type);
+        table.push_row(vec![
+            SqlValue::String(sequence.name.clone()),
+            SqlValue::Int(object_id),
+            SqlValue::Int(1),
+            SqlValue::String("SO".to_owned()),
+            SqlValue::String("SEQUENCE_OBJECT".to_owned()),
+            SqlValue::BigInt(i64::try_from(sequence.start_value).unwrap_or(0)),
+            SqlValue::BigInt(i64::try_from(sequence.increment).unwrap_or(1)),
+            SqlValue::BigInt(i64::try_from(sequence.min_value).unwrap_or(i64::MIN)),
+            SqlValue::BigInt(i64::try_from(sequence.max_value).unwrap_or(i64::MAX)),
+            SqlValue::Bit(sequence.is_cycling),
+            SqlValue::Bit(sequence.is_cached),
+            SqlValue::BigInt(i64::try_from(sequence.current_value()).unwrap_or(0)),
+            SqlValue::Bit(sequence.is_exhausted()),
+            SqlValue::TinyInt(shape.system_type_id),
+            SqlValue::Int(i32::from(shape.system_type_id)),
+        ]);
+    }
+    table
 }
 
 fn default_constraints(database: &Database) -> Table {

@@ -29,12 +29,12 @@ the first suites), **no** (out of scope).
 | --- | --- | --- |
 | `SELECT` expression list, aliases, arithmetic, comparison, `AND`/`OR`/`NOT`, `IS NULL`, `BETWEEN`, `IN (list)`, `LIKE`, `CASE`, scalar subqueries, `EXISTS` | now | |
 | `expr [NOT] IN (SELECT …)`, `SELECT @var = expr [, …]` | now | assignment reports no result set and keeps the last row's value |
-| `sys.tables`, `sys.columns`, `sys.types`, `sys.views`, `sys.schemas`, `sys.indexes`, `sys.identity_columns`, `sys.default_constraints`, `sys.foreign_keys`, `sys.foreign_key_columns`, `sys.extended_properties`, `sys.dm_exec_requests`, `sys.dm_exec_sessions`, `sys.dm_exec_procedure_stats`, `sys.dm_exec_sql_text`, `sys.database_files`, `INFORMATION_SCHEMA.TABLES`, `INFORMATION_SCHEMA.COLUMNS` | now | generated from the catalog; limited column sets. `OBJECT_ID`/`OBJECT_NAME` use the same synthetic ids; the DMVs report live sessions, active `WAITFOR`s, lock waits, the running batch through `sql_handle` and completed procedure executions |
+| `sys.tables`, `sys.columns`, `sys.types`, `sys.views`, `sys.schemas`, `sys.indexes`, `sys.identity_columns`, `sys.default_constraints`, `sys.foreign_keys`, `sys.foreign_key_columns`, `sys.sequences`, `sys.extended_properties`, `sys.dm_exec_requests`, `sys.dm_exec_sessions`, `sys.dm_exec_procedure_stats`, `sys.dm_exec_sql_text`, `sys.database_files`, `INFORMATION_SCHEMA.TABLES`, `INFORMATION_SCHEMA.COLUMNS` | now | generated from the catalog; limited column sets. `OBJECT_ID`/`OBJECT_NAME` use the same synthetic ids; the DMVs report live sessions, active `WAITFOR`s, lock waits, the running batch through `sql_handle` and completed procedure executions |
 | `SET <option> ON/OFF`, `SET @var = expr`, `SET IDENTITY_INSERT <table> ON/OFF`, `SET CONTEXT_INFO`, `SET TRANSACTION ISOLATION LEVEL`, `SET LOCK_TIMEOUT` | now | `READ UNCOMMITTED` skips lock waits, `REPEATABLE READ`/`SERIALIZABLE` hold shared locks to the end of the transaction, `SNAPSHOT` behaves like `READ COMMITTED`; a lock wait longer than `LOCK_TIMEOUT` is Msg 1222. `CONTEXT_INFO()` round-trips the value |
 | `DECLARE @var <type> [= expr]` | now | comma-separated variables are parsed |
 | `PRINT`, `RAISERROR` (severity ≤ 10 → `INFO`, else 50000) | now | argument substitution not implemented |
 | `USE <db>` | now | validates against the catalog |
-| `BEGIN/COMMIT/ROLLBACK/SAVE TRAN`, `@@TRANCOUNT` | now | nested counter; lock-based READ COMMITTED (ADR 0003): writes hold exclusive row locks until the transaction ends, readers wait for uncommitted rows, crossed waits report 1205 to one victim. A rollback, or a rollback to a savepoint, restores only what the transaction changed |
+| `BEGIN/COMMIT/ROLLBACK/SAVE TRAN`, `@@TRANCOUNT`, `XACT_STATE()` | now | nested counter; lock-based READ COMMITTED (ADR 0003): writes hold exclusive row locks until the transaction ends, readers wait for uncommitted rows, crossed waits report 1205 to one victim. A rollback, or a rollback to a savepoint, restores only what the transaction changed. `XACT_STATE()` returns `1` (committable), `0` (none), or `-1` (doomed, e.g. trigger or `SET XACT_ABORT ON` error inside `TRY`); `COMMIT` on a doomed transaction reports Msg 3930 |
 | `IF`/`WHILE`/`BEGIN…END`/`BREAK`/`CONTINUE`/`RETURN` | now | executed inside a batch and a procedure |
 | `SELECT … FROM`, inner/left/right/full/cross joins, `CROSS`/`OUTER APPLY`, `TOP`, `DISTINCT`, `ORDER BY`, `GROUP BY`/`HAVING`, `UNION [ALL]`/`INTERSECT`/`EXCEPT` | now | SQL Server's delayed-`ON` nested join (`a LEFT JOIN b INNER JOIN c ON … ON …`) is parenthesized before parsing |
 | `SELECT … INTO #t` | now | session-scoped temp table |
@@ -62,7 +62,8 @@ the first suites), **no** (out of scope).
 | `BACKUP DATABASE … TO DISK`, `RESTORE DATABASE … FROM DISK`, `DROP DATABASE`, `ALTER DATABASE … SET SINGLE_USER` | now | the backup is an in-memory catalog snapshot keyed by the path, so no file is written; `MOVE` clauses are accepted and ignored |
 | `KILL <spid>` | now | ends the target session's `WAITFOR` and releases its transaction locks |
 | `UPDATE STATISTICS` | now | accepted and ignored: there is no optimiser |
-| `MERGE`, sequences, synonyms, full-text | no | absent from typical corpora |
+| `CREATE SEQUENCE` / `ALTER SEQUENCE` / `DROP SEQUENCE [IF EXISTS]`, `NEXT VALUE FOR` | now | integer types (`tinyint`, `smallint`, `int`, `bigint`), `START WITH`, `INCREMENT BY`, `MINVALUE`/`MAXVALUE`/`NO MINVALUE`/`NO MAXVALUE`, `CYCLE`/`NO CYCLE`, `RESTART [WITH n]`, `DEFAULT (NEXT VALUE FOR …)`, `sys.sequences`; non-cycling overflow reports Msg 11728 |
+| `MERGE`, synonyms, full-text | no | absent from typical corpora |
 
 ### Schema-load gaps in a full external export
 
@@ -102,8 +103,8 @@ object name and line, so a caller can see exactly which routines were skipped.
 | `STRING_AGG(expr, separator)` | now | `WITHIN GROUP (ORDER BY …)` orders the values; without it they join in scan order |
 | `ISNUMERIC`, `ISDATE`, `FLOOR`, `CEILING`, `PI`, `LOG`, `COS` | next |
 | `SUM`, `AVG`, `MIN`, `MAX`, `COUNT`, `COUNT_BIG` aggregates | now | decimal results keep the input scale (`AVG` uses scale 6); `DISTINCT` is accepted for `COUNT`, `COUNT_BIG`, `SUM` and `AVG` |
-| `ERROR_MESSAGE`, `ERROR_NUMBER`, `ERROR_SEVERITY`, `ERROR_STATE`, `ERROR_LINE`, `ERROR_PROCEDURE` | now (inside `CATCH`) |
-| Scalar user functions (`CREATE FUNCTION … RETURNS …`) | now for a body that is one `RETURN <expr>`; a larger body reports 51000 by name |
+| `ERROR_MESSAGE`, `ERROR_NUMBER`, `ERROR_SEVERITY`, `ERROR_STATE`, `ERROR_LINE`, `ERROR_PROCEDURE`, `XACT_STATE` | now (`ERROR_*` inside `CATCH`; `XACT_STATE` everywhere) |
+| Scalar user functions (`CREATE FUNCTION … RETURNS …`) | now — single- and multi-statement bodies (`DECLARE`, `SET`, `SELECT @v = …`, `IF`/`ELSE`, `WHILE`, `RETURN`, recursion/nesting up to 32 levels); side-effecting statements report Msg 443 |
 | `FORMAT` | now | .NET-style date/time and numeric format strings (`N`, `F`, `C`, `P`, `D`, `X`/`x`, `G`, `E`, custom `0`/`#`/`,`/`.`, standard and custom date/time tokens) with culture support (`en-US`, `pt-BR`, `de-DE`, etc.); returns `nvarchar(4000)` or `NULL` |
 | `SERVERPROPERTY('InstanceDefaultDataPath'/'InstanceDefaultBackupPath'/'ProductVersion'/'ProductLevel'/'Edition'/'EngineEdition')` | now | fixed values; the data path is `/var/opt/mssql/data/` |
 | `TRY_CAST`, `IIF`, `OPENJSON` | now | see the statement table |
@@ -135,7 +136,7 @@ object name and line, so a caller can see exactly which routines were skipped.
 | `NOLOCK` and other hints | now — locking hints (`NOLOCK`, `READUNCOMMITTED`, `UPDLOCK`, `HOLDLOCK`, `SERIALIZABLE`, `REPEATABLEREAD`, `TABLOCK`, `TABLOCKX`, `XLOCK`, `READPAST`) apply per table, in both `WITH (…)` and the legacy `(NOLOCK)` form; access-path and query hints are stripped. `READPAST` reads past a lock without skipping the locked row |
 | `OPTION(RECOMPILE)`, `OPTION(MAXRECURSION n)` | now — parsed and ignored; recursion stays bounded at 100 |
 | `WITH ENCRYPTION` | now — accepted and ignored; the body is stored as written |
-| Triggers (`AFTER`/`FOR`, `INSTEAD OF` parsed and stored) | now — `AFTER` fires once per statement with every affected row in `inserted`/`deleted`, in its own variable scope; `INSTEAD OF` does not fire; nested triggers are on (the server default, 32 levels) and a running trigger does not fire itself again; `SET nested_triggers OFF` turns nesting off for the session; an autocommit statement and its triggers share one transaction (`@@TRANCOUNT` 1 inside); a trigger error other than `RAISERROR` rolls the transaction back, except inside `TRY` with an explicit transaction, which is left for `CATCH` (SQL Server dooms it; `XACT_STATE()` is not modelled) |
+| Triggers (`AFTER`/`FOR`, `INSTEAD OF`) | now — `AFTER` and `INSTEAD OF` fire once per statement with every affected row in `inserted`/`deleted`, in their own variable scope; `INSTEAD OF` replaces the base mutation on tables and views; nested triggers are on (the server default, 32 levels) and a running trigger does not fire itself again; `SET nested_triggers OFF` turns nesting off for the session; an autocommit statement and its triggers share one transaction (`@@TRANCOUNT` 1 inside); a trigger error other than `RAISERROR` rolls the transaction back, except inside `TRY` with an explicit transaction, which is doomed (`XACT_STATE() = -1`, `COMMIT` reports Msg 3930) for `CATCH` to roll back |
 | `OUTPUT` parameters | now — returned as `RETURNVALUE` tokens on RPC |
 | XML methods `nodes()` and `value()` | now — `expr.nodes('/path')` in `FROM`/`CROSS APPLY`, `expr.value('.', type)`; `query()` and `exist()` report 51000 |
 | `GEOGRAPHY::Point` / `STDistance` | now — haversine metres, SRID 4326 is the only SRID accepted |
@@ -206,9 +207,11 @@ and the TDS version stay `16.0.1000.6`.
 6. `ATTENTION` interrupts a `WAITFOR`, a lock wait, and a running batch: the
    engine checks the cancellation flag between statements and rows, so an
    arbitrary query stops soon after the acknowledgement.
-7. Window functions run over the whole partition, or as a running aggregate in
-   `ORDER BY` order; explicit `ROWS`/`RANGE` frames are not modelled. A window
-   inside an `APPLY` resolves its correlated columns against the apply source.
+7. Window functions support `PARTITION BY`, `ORDER BY`, and explicit `ROWS`/`RANGE`
+   frames (`BETWEEN … AND …` and single-bound shorthand, including peer groups
+   in `RANGE`); without an explicit frame, an `ORDER BY` defaults to
+   `RANGE UNBOUNDED PRECEDING`. A window inside an `APPLY` resolves its
+   correlated columns against the apply source.
 8. The server clock (`GETDATE`, `SYSDATETIME`) is **UTC**, matching the
    wall-clock `datetime` values a JavaScript client sends. A real SQL Server
    returns its host's local time.

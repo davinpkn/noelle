@@ -33,10 +33,12 @@ pub enum Statement {
     CreateProcedure(Procedure),
     CreateFunction(Function),
     CreateTrigger(Trigger),
+    CreateSequence(CreateSequence),
     AlterProcedure(Procedure),
     /// `ALTER TABLE <table> ADD <constraint>[, …]`.
     AlterTable(AlterTable),
     AlterTrigger(Trigger),
+    AlterSequence(AlterSequence),
     Drop(Drop),
     /// `IF <condition> <statement> [ELSE <statement>]`.
     If {
@@ -694,6 +696,35 @@ pub enum DropObject {
     Procedure,
     Function,
     Trigger,
+    Sequence,
+}
+
+/// `CREATE SEQUENCE [schema.]name [AS <int_type>] [START WITH n] …`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateSequence {
+    pub name: String,
+    pub data_type: Option<SqlType>,
+    pub start_with: Option<i128>,
+    pub increment_by: Option<i128>,
+    /// `None`: omitted; `Some(None)`: `NO MINVALUE`; `Some(Some(n))`: `MINVALUE n`.
+    pub min_value: Option<Option<i128>>,
+    /// `None`: omitted; `Some(None)`: `NO MAXVALUE`; `Some(Some(n))`: `MAXVALUE n`.
+    pub max_value: Option<Option<i128>>,
+    pub cycle: Option<bool>,
+    pub cache: Option<bool>,
+}
+
+/// `ALTER SEQUENCE [schema.]name [RESTART [WITH n]] [INCREMENT BY n] …`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterSequence {
+    pub name: String,
+    /// `None`: no restart; `Some(None)`: `RESTART`; `Some(Some(n))`: `RESTART WITH n`.
+    pub restart: Option<Option<i128>>,
+    pub increment_by: Option<i128>,
+    pub min_value: Option<Option<i128>>,
+    pub max_value: Option<Option<i128>>,
+    pub cycle: Option<bool>,
+    pub cache: Option<bool>,
 }
 
 /// A scalar function definition, including its already-parsed body.
@@ -831,6 +862,8 @@ pub enum Expr {
         lon: Box<Expr>,
         srid: Box<Expr>,
     },
+    /// `NEXT VALUE FOR [schema.]name`.
+    NextValueFor(String),
     /// `receiver.method(args)`: the T-SQL instance-method form, used by
     /// `geography.STDistance(other)`.
     MethodCall {
@@ -1008,6 +1041,7 @@ impl Expr {
                 lon.display_name(),
                 srid.display_name()
             ),
+            Self::NextValueFor(name) => format!("NEXT VALUE FOR {name}"),
             Self::MethodCall {
                 receiver,
                 name,

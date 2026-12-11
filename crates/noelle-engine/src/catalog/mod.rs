@@ -8,6 +8,7 @@
 pub mod ddl;
 pub mod metadata;
 pub mod routine;
+pub mod sequence;
 pub mod table;
 pub mod trigger;
 pub mod view;
@@ -16,6 +17,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub use routine::{Routine, RoutineKind, RoutineParameter};
+pub use sequence::Sequence;
 pub use table::{CheckConstraint, ForeignKey, Index, KeyConstraint, Table, TableColumn};
 pub use trigger::{Trigger, TriggerEvent, TriggerEvents};
 pub use view::View;
@@ -54,6 +56,7 @@ pub struct Touched {
     pub views: std::collections::BTreeSet<String>,
     pub routines: std::collections::BTreeSet<String>,
     pub triggers: std::collections::BTreeSet<String>,
+    pub sequences: std::collections::BTreeSet<String>,
     /// The before-image of each row an `INSERT`, `UPDATE` or `DELETE` changed,
     /// so a rollback does not have to replace a table another session wrote.
     pub rows: BTreeMap<String, Vec<RowUndo>>,
@@ -69,6 +72,7 @@ enum ObjectKind {
     View,
     Routine,
     Trigger,
+    Sequence,
 }
 
 /// One row a transaction changed.
@@ -112,6 +116,13 @@ impl Touched {
         }
     }
 
+    pub fn sequence(&mut self, database: &str, name: &str) {
+        if let Some(key) = self.remember(database, name) {
+            self.log.push((ObjectKind::Sequence, key.clone()));
+            self.sequences.insert(key);
+        }
+    }
+
     /// What was touched after `earlier`, a copy taken at a savepoint. Row
     /// changes keep only the entries recorded since then.
     #[must_use]
@@ -126,6 +137,7 @@ impl Touched {
                 ObjectKind::View => &mut delta.views,
                 ObjectKind::Routine => &mut delta.routines,
                 ObjectKind::Trigger => &mut delta.triggers,
+                ObjectKind::Sequence => &mut delta.sequences,
             };
             set.insert(key.clone());
         }
@@ -214,6 +226,8 @@ pub struct Database {
     pub routines: BTreeMap<String, Arc<Routine>>,
     /// DML triggers keyed by their canonical `schema.name`.
     pub triggers: BTreeMap<String, Arc<Trigger>>,
+    /// Sequence objects keyed by their canonical `schema.name`.
+    pub sequences: BTreeMap<String, Arc<Sequence>>,
     /// Completed executions per procedure `object_id`, which
     /// `sys.dm_exec_procedure_stats` reports. Clones share it, so a rolled-back
     /// statement or transaction keeps its counts, as SQL Server's plan cache
@@ -230,6 +244,7 @@ impl Database {
             views: BTreeMap::new(),
             routines: BTreeMap::new(),
             triggers: BTreeMap::new(),
+            sequences: BTreeMap::new(),
             procedure_stats: Arc::default(),
         }
     }
@@ -437,6 +452,25 @@ impl Database {
             .is_some_and(|key| self.triggers.remove(&key).is_some())
     }
 
+    #[must_use]
+    pub fn sequence(&self, name: &str) -> Option<&Sequence> {
+        self.sequences.get(&self.object_key(name)?).map(Arc::as_ref)
+    }
+
+    pub fn insert_sequence(&mut self, sequence: Sequence) {
+        self.sequences
+            .insert(sequence.qualified_name().to_lowercase(), Arc::new(sequence));
+    }
+
+    pub fn remove_sequence(&mut self, name: &str) -> bool {
+        self.object_key(name)
+            .is_some_and(|key| self.sequences.remove(&key).is_some())
+    }
+
+    pub fn sequences(&self) -> impl Iterator<Item = &Sequence> {
+        self.sequences.values().map(Arc::as_ref)
+    }
+
     /// `AFTER` triggers attached to `table` that listen for `event`, ordered by
     /// name so firing is deterministic.
     #[must_use]
@@ -567,6 +601,16 @@ impl Catalog {
                 }
                 None => {
                     current.remove_trigger(key);
+                }
+            }
+        }
+        for key in &touched.sequences {
+            match before.sequences.get(key) {
+                Some(sequence) => {
+                    current.sequences.insert(key.clone(), Arc::clone(sequence));
+                }
+                None => {
+                    current.remove_sequence(key);
                 }
             }
         }

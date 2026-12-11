@@ -326,6 +326,46 @@ impl EngineError {
         )
     }
 
+    /// Msg 3930 — `COMMIT` or savepoint rollback on a doomed transaction.
+    #[must_use]
+    pub fn transaction_uncommittable(line: u32) -> Self {
+        Self::new(
+            39_30,
+            16,
+            1,
+            "The current transaction cannot be committed and cannot support operations that write \
+             to the log file. Roll back the transaction.",
+            line,
+        )
+    }
+
+    /// Msg 443 — a scalar function attempted a side-effecting statement.
+    #[must_use]
+    pub fn invalid_function_operator(operator: &str, line: u32) -> Self {
+        Self::new(
+            443,
+            16,
+            15,
+            format!("Invalid use of a side-effecting operator '{operator}' within a function."),
+            line,
+        )
+    }
+
+    /// Msg 11728 — a non-cycling sequence reached its minimum or maximum value.
+    #[must_use]
+    pub fn sequence_overflow(name: &str, line: u32) -> Self {
+        Self::new(
+            11_728,
+            16,
+            1,
+            format!(
+                "The sequence object '{name}' has reached its minimum or maximum value. Restart \
+                 the sequence object to allow new values to be generated."
+            ),
+            line,
+        )
+    }
+
     /// Msg 5074 — an object depends on the column being dropped.
     #[must_use]
     pub fn dependent_column(object: &str, column: &str, line: u32) -> Self {

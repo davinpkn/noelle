@@ -61,6 +61,9 @@ pub struct Session {
     pub row_count: u64,
     pub no_count: bool,
     pub transaction_count: u32,
+    /// True when the active explicit transaction is uncommittable (doomed),
+    /// e.g. after a trigger error or `SET XACT_ABORT ON` error inside `TRY`.
+    pub transaction_doomed: bool,
     /// `GETDATE()` is constant within a batch; the session clock models that.
     pub now: NaiveDateTime,
     /// `VERBOSE_TRUNCATION_WARNINGS` (default on): a truncated value names its
@@ -104,6 +107,9 @@ pub struct Session {
     /// How many triggers are currently running. Nested triggers are off by
     /// default, so a trigger's own DML does not fire another trigger.
     trigger_depth: usize,
+    /// How many scalar user-defined functions are currently nested on the
+    /// call stack, bounded by SQL Server's 32-level nesting limit.
+    pub(crate) function_depth: usize,
     /// The `inserted`/`deleted` relations of the trigger currently running.
     trigger_tables: BTreeMap<String, Table>,
     /// Set when deadlock detection rolled this transaction back; the client's
@@ -145,6 +151,7 @@ impl Session {
             row_count: 0,
             no_count: false,
             transaction_count: 0,
+            transaction_doomed: false,
             now: chrono::Utc::now().naive_utc(),
             verbose_truncation_warnings: true,
             fetch_status: -1,
@@ -161,6 +168,7 @@ impl Session {
             touched: crate::catalog::Touched::default(),
             savepoints: Vec::new(),
             trigger_depth: 0,
+            function_depth: 0,
             trigger_tables: BTreeMap::new(),
             deadlock_victim: false,
             try_depth: 0,
@@ -179,7 +187,7 @@ impl Session {
     /// temp tables, table variables or cursors, which SQL Server does not let
     /// a function see. Copying those per call made a function in a loop cost
     /// as much as the caller's data.
-    fn function_session(&self) -> Self {
+    pub(crate) fn function_session(&self) -> Self {
         Self {
             id: self.id,
             database: self.database.clone(),
@@ -189,6 +197,7 @@ impl Session {
             row_count: self.row_count,
             no_count: self.no_count,
             transaction_count: self.transaction_count,
+            transaction_doomed: self.transaction_doomed,
             now: self.now,
             verbose_truncation_warnings: self.verbose_truncation_warnings,
             fetch_status: self.fetch_status,
@@ -205,6 +214,7 @@ impl Session {
             touched: crate::catalog::Touched::default(),
             savepoints: Vec::new(),
             trigger_depth: self.trigger_depth,
+            function_depth: self.function_depth,
             trigger_tables: BTreeMap::new(),
             deadlock_victim: false,
             try_depth: self.try_depth,
@@ -253,6 +263,20 @@ impl Session {
             .get(&normalize(name))
             .and_then(SqlValue::as_sql_bool)
             .unwrap_or(false)
+    }
+
+    /// `XACT_STATE()`: `1` for an active committable transaction, `0` for no
+    /// active transaction, and `-1` for an active uncommittable (doomed)
+    /// transaction.
+    #[must_use]
+    pub fn xact_state(&self) -> i16 {
+        if self.transaction_count == 0 {
+            0
+        } else if self.transaction_doomed {
+            -1
+        } else {
+            1
+        }
     }
 
     /// Enters a procedure frame whose variables are visible to the body.
@@ -367,6 +391,11 @@ impl Session {
     pub(crate) fn touch_trigger(&mut self, name: &str) {
         let database = self.database.clone();
         self.touched.trigger(&database, name);
+    }
+
+    pub(crate) fn touch_sequence(&mut self, name: &str) {
+        let database = self.database.clone();
+        self.touched.sequence(&database, name);
     }
 
     /// The key of a `LOCAL` cursor named `name` in the current batch,
@@ -653,6 +682,9 @@ impl Engine {
 
     /// `BEGIN TRANSACTION`: opens a nested transaction level.
     pub fn begin_transaction(&self, session: &mut Session) {
+        if session.transaction_count == 0 {
+            session.transaction_doomed = false;
+        }
         session.transaction_count = session.transaction_count.saturating_add(1);
         session.deadlock_victim = false;
     }
@@ -668,6 +700,9 @@ impl Engine {
                 "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.",
                 1,
             ));
+        }
+        if session.transaction_doomed {
+            return Err(EngineError::transaction_uncommittable(1));
         }
         session.transaction_count -= 1;
         if session.transaction_count == 0 {
@@ -691,6 +726,7 @@ impl Engine {
             return Err(EngineError::rollback_without_transaction(1));
         }
         session.transaction_count = 0;
+        session.transaction_doomed = false;
         session.savepoints.clear();
         self.restore_transaction(session);
         self.locks.release_transaction(session.id);
@@ -718,6 +754,9 @@ impl Engine {
         session: &mut Session,
         name: &str,
     ) -> Result<(), EngineError> {
+        if session.transaction_doomed {
+            return Err(EngineError::transaction_uncommittable(1));
+        }
         let Some(index) = session
             .savepoints
             .iter()
@@ -778,6 +817,7 @@ impl Engine {
         self.locks.release(session.id);
         if session.transaction_count > 0 {
             session.transaction_count = 0;
+            session.transaction_doomed = false;
             session.savepoints.clear();
             self.restore_transaction(session);
         } else {
@@ -948,6 +988,17 @@ impl Engine {
                         statement = %statement_kind(statement),
                         "statement failed"
                     );
+                    if session.option_is_on("xact_abort")
+                        && !error.from_raiserror
+                        && !session.transaction_doomed
+                        && session.transaction_count > 0
+                    {
+                        if session.try_depth > 0 {
+                            session.transaction_doomed = true;
+                        } else {
+                            let _ = self.rollback_transaction(session);
+                        }
+                    }
                     return Err(error);
                 }
                 result => return result,
@@ -1115,6 +1166,26 @@ impl Engine {
                 })?;
                 session.touch_trigger(&trigger.name);
             }
+            Statement::CreateSequence(sequence) => {
+                let database_name = Self::database_name(session);
+                self.with_write(session, |catalog, _session| {
+                    let database = catalog
+                        .database_mut(&database_name)
+                        .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
+                    ddl::create_sequence(database, sequence, 1)
+                })?;
+                session.touch_sequence(&sequence.name);
+            }
+            Statement::AlterSequence(sequence) => {
+                let database_name = Self::database_name(session);
+                self.with_write(session, |catalog, _session| {
+                    let database = catalog
+                        .database_mut(&database_name)
+                        .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
+                    ddl::alter_sequence(database, sequence, 1)
+                })?;
+                session.touch_sequence(&sequence.name);
+            }
             Statement::DropIndex(drop) => {
                 let database_name = Self::database_name(session);
                 self.with_write(session, |catalog, _session| {
@@ -1132,6 +1203,11 @@ impl Engine {
                         .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
                     ddl::drop_object(database, drop, 1)
                 })?;
+                if drop.object == ir::DropObject::Sequence {
+                    for name in &drop.names {
+                        session.touch_sequence(name);
+                    }
+                }
             }
             Statement::SetOption { name, value } => {
                 let value = self.eval(session, value)?;
@@ -5214,14 +5290,17 @@ impl Engine {
             }
         }
         // A trigger runs with `XACT_ABORT` on: any error but `RAISERROR`
-        // rolls the transaction back. Inside `TRY` an explicit transaction is
-        // left for the `CATCH` block to roll back, where SQL Server dooms it.
+        // rolls the transaction back outside `TRY`, or dooms an explicit
+        // transaction inside `TRY` so `CATCH` sees `XACT_STATE() = -1`.
         if let Err(error) = &result
             && !error.from_raiserror
             && session.transaction_count > 0
-            && session.try_depth == 0
         {
-            let _ = self.rollback_transaction(session);
+            if session.try_depth == 0 {
+                let _ = self.rollback_transaction(session);
+            } else {
+                session.transaction_doomed = true;
+            }
         }
 
         session
@@ -5403,6 +5482,14 @@ impl Engine {
                 let srid = self.eval_scoped(session, srid, scope)?;
                 relational::geography_point(lat, lon, srid)
             }
+            Expr::NextValueFor(name) => self
+                .with_metadata_database(session, scope, |database| {
+                    let sequence = database
+                        .sequence(name)
+                        .ok_or_else(|| EngineError::invalid_object(name, 1))?;
+                    sequence.next_value(1)
+                })
+                .unwrap_or_else(|| Err(EngineError::unknown_database(&session.database, 1))),
             Expr::MethodCall {
                 receiver,
                 name,
@@ -6012,6 +6099,7 @@ impl Engine {
             "ERROR_LINE" => Ok(session.error_info.as_ref().map_or(SqlValue::Null, |error| {
                 SqlValue::Int(i32::try_from(error.line).unwrap_or(i32::MAX))
             })),
+            "XACT_STATE" => Ok(SqlValue::SmallInt(session.xact_state())),
             other => {
                 let routine = self
                     .with_metadata_database(session, scope, |database| {
@@ -6069,10 +6157,11 @@ impl Engine {
         }
     }
 
-    /// Evaluates a scalar function whose body is one `RETURN <expr>`.
+    /// Evaluates a scalar user-defined function (single- or multi-statement).
     ///
-    /// The parameters live in a session of their own, so a function cannot
-    /// see or change the caller's variables - which is also SQL Server's rule.
+    /// The parameters and local variables live in a session of their own, so a
+    /// function cannot see or change the caller's variables or mutate base
+    /// tables — matching SQL Server's rules.
     fn call_scalar_function(
         &self,
         session: &Session,
@@ -6080,40 +6169,14 @@ impl Engine {
         args: &[Expr],
         scope: Option<&RowScope<'_>>,
     ) -> Result<SqlValue, EngineError> {
-        let Some(returned) = routine.returned_expression() else {
-            return Err(EngineError::unsupported(
-                format!(
-                    "scalar function {} with this body",
-                    routine.qualified_name()
-                ),
-                1,
-            ));
-        };
-        if args.len() > routine.parameters.len() {
-            return Err(EngineError::new(
-                174,
-                15,
-                1,
-                "The function requires more arguments than were supplied.",
-                1,
-            ));
+        let mut evaluated = Vec::with_capacity(args.len());
+        for argument in args {
+            evaluated.push(self.eval_scoped(session, argument, scope)?);
         }
-        let mut local = session.function_session();
-        for (index, parameter) in routine.parameters.iter().enumerate() {
-            let value = match args.get(index) {
-                Some(argument) => self.eval_scoped(session, argument, scope)?,
-                None => match parameter.default.as_ref() {
-                    Some(Expr::Literal(value)) => value.clone(),
-                    _ => SqlValue::Null,
-                },
-            };
-            local.set_variable(&normalize(&parameter.name), value);
-        }
-        let value = self.eval_scoped(&local, returned, scope)?;
-        match routine.returns {
-            Some(data_type) => self.coerce(value, data_type),
-            None => Ok(value),
-        }
+        self.with_metadata_database(session, scope, |database| {
+            relational::eval_scalar_function(session, database, routine, &evaluated)
+        })
+        .unwrap_or_else(|| Err(EngineError::unknown_database(&session.database, 1)))
     }
 
     fn coerce(&self, value: SqlValue, target: SqlType) -> Result<SqlValue, EngineError> {
@@ -6917,6 +6980,7 @@ fn static_type(expr: &Expr, table: Option<&Table>) -> SqlType {
             }),
         Expr::Cast { data_type, .. } => *data_type,
         Expr::GeographyPoint { .. } => SqlType::Geography,
+        Expr::NextValueFor(_) => SqlType::BigInt,
         Expr::MethodCall { name, .. } => match name.to_uppercase().as_str() {
             "STDISTANCE" => SqlType::Float,
             _ => SqlType::Int,
