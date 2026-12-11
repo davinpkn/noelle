@@ -1518,9 +1518,10 @@ fn lower_alter_table(table: &ast::AlterTable, line: u32) -> Result<ir::Statement
                     ir::TableConstraintKind::PrimaryKey { .. }
                         | ir::TableConstraintKind::Unique { .. }
                         | ir::TableConstraintKind::ForeignKey(_)
+                        | ir::TableConstraintKind::Check(_)
                 ) {
                     return unsupported(
-                        "ALTER TABLE ADD constraint other than PRIMARY KEY, UNIQUE or FOREIGN KEY",
+                        "ALTER TABLE ADD constraint other than PRIMARY KEY, UNIQUE, FOREIGN KEY or CHECK",
                         line,
                     );
                 }
@@ -1562,6 +1563,7 @@ fn lower_alter_table(table: &ast::AlterTable, line: u32) -> Result<ir::Statement
         constraints,
         defaults,
         drops,
+        with_check: true,
     }))
 }
 
@@ -1612,6 +1614,7 @@ fn lower_column(column: &ast::ColumnDef, line: u32) -> Result<ir::ColumnDefiniti
         unique: false,
         unique_name: None,
         references: None,
+        checks: Vec::new(),
     };
     for option in &column.options {
         let constraint_name = option.name.as_ref().map(|name| name.value.clone());
@@ -1646,7 +1649,18 @@ fn lower_column(column: &ast::ColumnDef, line: u32) -> Result<ir::ColumnDefiniti
                         foreign_key.on_delete,
                         Some(ast::ReferentialAction::Cascade)
                     ),
+                    on_update_cascade: matches!(
+                        foreign_key.on_update,
+                        Some(ast::ReferentialAction::Cascade)
+                    ),
                 });
+            }
+            ColumnOption::Check(check) => {
+                let name = constraint_name
+                    .or_else(|| check.name.as_ref().map(|ident| ident.value.clone()));
+                definition
+                    .checks
+                    .push((name, lower_expr(&check.expr, line)?));
             }
             // noelle compares and sorts under the database collation, which
             // is what `DATABASE_DEFAULT` names. A different column collation
@@ -1749,6 +1763,10 @@ fn lower_table_constraint(
                     .collect(),
                 on_delete_cascade: matches!(
                     foreign.on_delete,
+                    Some(ast::ReferentialAction::Cascade)
+                ),
+                on_update_cascade: matches!(
+                    foreign.on_update,
                     Some(ast::ReferentialAction::Cascade)
                 ),
             }),

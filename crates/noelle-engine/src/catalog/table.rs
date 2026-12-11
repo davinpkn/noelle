@@ -97,6 +97,8 @@ pub struct ForeignKey {
     pub referenced_columns: Vec<String>,
     /// `ON DELETE CASCADE`: the parent delete removes the child rows.
     pub on_delete_cascade: bool,
+    /// `ON UPDATE CASCADE`: the parent key update propagates to the child rows.
+    pub on_update_cascade: bool,
 }
 
 impl ForeignKey {
@@ -116,8 +118,18 @@ impl ForeignKey {
             referenced_table: referenced_table.into(),
             referenced_columns: referenced_columns.into_iter().map(Into::into).collect(),
             on_delete_cascade: false,
+            on_update_cascade: false,
         }
     }
+}
+
+/// A `CHECK` constraint declared on a table or a column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckConstraint {
+    pub name: String,
+    /// The column this constraint was declared on, if column-level.
+    pub column: Option<String>,
+    pub expr: Expr,
 }
 
 /// A secondary index declared with `CREATE INDEX`.
@@ -144,6 +156,7 @@ pub struct Table {
     pub primary_key: Option<KeyConstraint>,
     pub uniques: Vec<KeyConstraint>,
     pub foreign_keys: Vec<ForeignKey>,
+    pub checks: Vec<CheckConstraint>,
     pub indexes: Vec<Index>,
     /// Constraints disabled with `ALTER TABLE … NOCHECK CONSTRAINT`; `"*"` is
     /// the `ALL` form. SQL Server stops enforcing them until they are enabled
@@ -172,6 +185,7 @@ impl Table {
             primary_key: None,
             uniques: Vec::new(),
             foreign_keys: Vec::new(),
+            checks: Vec::new(),
             indexes: Vec::new(),
             disabled_constraints: BTreeSet::new(),
             identity_next: BTreeMap::new(),
@@ -194,6 +208,12 @@ impl Table {
     #[must_use]
     pub fn with_foreign_key(mut self, constraint: ForeignKey) -> Self {
         self.foreign_keys.push(constraint);
+        self
+    }
+
+    #[must_use]
+    pub fn with_check(mut self, constraint: CheckConstraint) -> Self {
+        self.checks.push(constraint);
         self
     }
 

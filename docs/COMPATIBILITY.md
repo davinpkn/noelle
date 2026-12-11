@@ -40,8 +40,8 @@ the first suites), **no** (out of scope).
 | `SELECT … INTO #t` | now | session-scoped temp table |
 | `INSERT` (column list, `IDENTITY`, `DEFAULT`, `DEFAULT VALUES`, `OUTPUT`, `OUTPUT … INTO @table`), `INSERT … SELECT` (including a parenthesised query, `UNION`, and a `WITH … INSERT` CTE), `INSERT INTO @table … EXEC`, `UPDATE` (including `UPDATE … FROM … JOIN` and `UPDATE TOP (n)`), `DELETE` (including `DELETE TOP (n)` and `DELETE [alias] FROM <sources>`), `WITH … DELETE`, `TRUNCATE TABLE` | now | `INSERT … SELECT` materialises the query first; `UPDATE/DELETE … FROM` match the target row by primary key; `TOP` and the `FROM` sources are read by the front end because sqlparser only knows `TOP` in `SELECT` |
 | `CREATE TABLE` / `CREATE VIEW` / `CREATE INDEX` / `CREATE PROCEDURE` / `CREATE FUNCTION` / `CREATE TRIGGER` | now | loaded from `--schema`; procedure bodies are executed by `EXEC`; `CREATE INDEX` accepts `INCLUDE` and works on temp tables |
-| `ALTER TABLE … ADD PRIMARY KEY/UNIQUE/FOREIGN KEY`, `ADD <column>`, `ADD CONSTRAINT <n> DEFAULT <v> FOR <col>`, `DROP CONSTRAINT`, `DROP COLUMN` | now | `WITH CHECK`/`NOCHECK` is accepted, and `NOCHECK CONSTRAINT` disables enforcement until `CHECK CONSTRAINT` (a `WITH NOCHECK CHECK` enables it without a scan); a `NOT NULL` column without a default on a filled table reports 4901, and dropping a column a constraint depends on reports 5074 |
-| `ON DELETE CASCADE` | now | a foreign key declared or re-added with the action removes the child rows recursively; `ON UPDATE` has no cascade |
+| `ALTER TABLE … ADD PRIMARY KEY/UNIQUE/FOREIGN KEY/CHECK`, `ADD <column>`, `ADD CONSTRAINT <n> DEFAULT <v> FOR <col>`, `DROP CONSTRAINT`, `DROP COLUMN` | now | `WITH CHECK`/`NOCHECK` is accepted (`WITH CHECK` validates existing rows on `CHECK` constraints, `WITH NOCHECK` skips the scan), and `NOCHECK CONSTRAINT` disables enforcement until `CHECK CONSTRAINT` (`WITH CHECK CHECK` validates existing rows, `WITH NOCHECK CHECK` or bare `CHECK` enables it without a scan); a `NOT NULL` column without a default on a filled table reports 4901, and dropping a column a constraint depends on reports 5074 |
+| `ON DELETE CASCADE`, `ON UPDATE CASCADE` | now | a foreign key declared or re-added with `ON DELETE CASCADE` removes child rows recursively; `ON UPDATE CASCADE` propagates parent key updates to child rows recursively, enforces child constraints and fires child `AFTER UPDATE` triggers |
 | `CREATE [UNIQUE] CLUSTERED/NONCLUSTERED INDEX` | now | clustering is accepted and the index is stored like a plain index |
 | `ALTER PROCEDURE` / `ALTER TRIGGER` / `DROP TABLE` / `DROP VIEW` / `DROP INDEX … ON <table>` / `DROP PROCEDURE` / `DROP FUNCTION` / `DROP TRIGGER` | now | `WITH ENCRYPTION`/`RECOMPILE`/`EXECUTE AS` on a procedure is accepted and ignored |
 | `EXEC <proc> @a = value`, `EXEC @rc = <proc>`, `EXEC sp_getapplock`/`sp_releaseapplock` | now | named/positional arguments, defaults, `OUTPUT` parameters and return status; application locks are real locks with `Transaction` or `Session` owners, `@LockTimeout`, and SQL Server's return codes (0, 1, -1, -3, -999). Releasing a lock that is not held is Msg 1223 |
@@ -49,7 +49,7 @@ the first suites), **no** (out of scope).
 | Cursors (`DECLARE`/`OPEN`/`FETCH`/`CLOSE`/`DEALLOCATE`, `@@FETCH_STATUS`) | now | `LOCAL`, `FORWARD_ONLY`, `STATIC`/`FAST_FORWARD`; `FETCH NEXT` only; a trailing `FOR UPDATE [OF …]`/`FOR READ ONLY` clause is accepted and ignored |
 | Nested `sp_executesql`, `EXEC(@sql)` | now | parameter binding through `sp_executesql`'s declaration list |
 | Temp tables (`#t`), including `SELECT … INTO` | now | session-scoped; temp-table writes are outside `ROLLBACK` |
-| `ENABLE`/`DISABLE TRIGGER`, `UPDATE(<column>)` inside an `UPDATE` trigger, `DBCC CHECKIDENT … RESEED` | now | a disabled trigger stays in the catalog but does not fire |
+| `ENABLE`/`DISABLE TRIGGER`, `INSTEAD OF` triggers (tables and views), `UPDATE(<column>)` inside an `UPDATE` trigger, `DBCC CHECKIDENT … RESEED` | now | a disabled trigger stays in the catalog but does not fire; an enabled `INSTEAD OF` trigger replaces the base DML mutation and exposes attempted rows in `inserted`/`deleted` |
 | Table variables (`DECLARE @t TABLE (…)`) | now | batch-scoped: dropped at `GO` and session end; a repeated declaration reports 2714 and a reference out of scope 1087 |
 | Table-valued parameters | now | `@p <type> READONLY` parameters accept a table variable; `DECLARE @t <type>` defers the column list to the first `INSERT INTO @t (columns) VALUES`, because the export carries no `CREATE TYPE` |
 | `WITH` CTEs, including recursive | now | a recursive CTE needs a `UNION`/`UNION ALL` anchor and stops at `MAXRECURSION` 100; a column list names the anchor before the recursive member |
@@ -192,8 +192,9 @@ and the TDS version stay `16.0.1000.6`.
    value stops at 28.
 2. `SNAPSHOT` isolation and `READ_COMMITTED_SNAPSHOT` are not modelled; a
    `SNAPSHOT` session behaves like `READ COMMITTED`.
-3. Constraint errors name the constraint, table and column; a CHECK
-   constraint is not evaluated and reports 51000.
+3. Constraint errors name the constraint, table and column; `CHECK`
+   constraints evaluate on `INSERT`, `UPDATE`, and `ALTER TABLE … WITH CHECK`
+   (SQL `NULL`/`UNKNOWN` passes; `FALSE` reports 547).
 4. Locking follows ADR 0003: row locks are keyed by primary key (a table
    without one is locked whole), there are no intent locks, no escalation and
    no key-range locks beyond `HOLDLOCK`'s lock on the key its filter names. A

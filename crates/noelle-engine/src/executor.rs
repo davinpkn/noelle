@@ -44,6 +44,7 @@ struct Savepoint {
 
 /// Rows `ON DELETE CASCADE` removed, paired with the table they came from.
 type CascadedRows = Vec<(String, Vec<Vec<SqlValue>>)>;
+type RowDelta = (Vec<Vec<SqlValue>>, Vec<Vec<SqlValue>>);
 
 /// Scalar parameters and table-valued parameters bound for one call.
 type BoundArguments = (HashMap<String, SqlValue>, HashMap<String, Table>);
@@ -1198,8 +1199,29 @@ impl Engine {
                 table,
                 name,
                 enabled,
+                with_check,
             } => {
                 let wanted = resolve_name(table).to_owned();
+                if *enabled && *with_check {
+                    let catalog = self.catalog();
+                    let Some(database) = catalog.database(&session.database) else {
+                        return Err(EngineError::unknown_database(&session.database, 1));
+                    };
+                    let Some(existing) = database.table(&wanted) else {
+                        return Err(EngineError::invalid_object(&wanted, 1));
+                    };
+                    let mut preview = existing.clone();
+                    preview.enable_constraints(name.as_deref());
+                    for row in &preview.rows {
+                        self.check_check_constraints(
+                            session,
+                            database,
+                            &preview,
+                            row,
+                            "ALTER TABLE",
+                        )?;
+                    }
+                }
                 let mut catalog = self.catalog_mut();
                 let Some(database) = catalog.database_mut(&session.database) else {
                     return Err(EngineError::unknown_database(&session.database, 1));
@@ -2460,6 +2482,23 @@ impl Engine {
             return Ok(());
         }
 
+        let instead_triggers =
+            self.instead_of_triggers(session, &insert.table, TriggerEvent::Insert);
+        if !instead_triggers.is_empty() {
+            let target_table = self.materialize_target_for_instead_of(session, &insert.table)?;
+            let attempted = self.build_instead_of_insert_rows(session, &target_table, insert)?;
+            self.fire_triggers_for_table(
+                session,
+                &target_table,
+                &instead_triggers,
+                &attempted,
+                &[],
+                &std::collections::BTreeSet::new(),
+            )?;
+            self.finish_mutation(session, outcome, attempted.len(), None);
+            return Ok(());
+        }
+
         let triggers = self.after_triggers(session, &insert.table, TriggerEvent::Insert);
         let database_name = Self::database_name(session);
         let mutation = self.with_write(session, |catalog, session| {
@@ -2658,6 +2697,7 @@ impl Engine {
                 };
                 row[index] = self.column_value(session, table, index, value, "INSERT")?;
             }
+            self.check_check_constraints(session, database, table, &row, "INSERT")?;
             self.check_foreign_keys(session, table, &row, resolver, &mut parent_keys, "INSERT")?;
             rows.push(row);
         }
@@ -2692,6 +2732,7 @@ impl Engine {
         session: &Session,
         database: &Database,
         table: &mut Table,
+        resolver: &Resolver<'_>,
         update: &Update,
     ) -> Result<Mutation, EngineError> {
         // The target is implicitly part of the FROM list in SQL Server, as in
@@ -2833,11 +2874,33 @@ impl Engine {
         let mut deleted_rows = Vec::new();
         let mut output_rows = Vec::new();
         let mut affected = 0usize;
+        let mut parent_keys = ParentKeys::new();
         for (index, replacement) in replacements.into_iter().enumerate() {
             let Some(new_row) = replacement else {
                 continue;
             };
             let old_row = rows[index].clone();
+            self.check_check_constraints(session, database, table, &new_row, "UPDATE")?;
+            self.check_foreign_keys(
+                session,
+                table,
+                &new_row,
+                resolver,
+                &mut parent_keys,
+                "UPDATE",
+            )?;
+            if let Some((constraint, child_table, child_column)) =
+                self.blocking_reference_for_update(table, &old_row, &new_row, resolver)?
+            {
+                return Err(EngineError::reference_constraint(
+                    "UPDATE",
+                    &constraint,
+                    &session.database,
+                    &child_table,
+                    &child_column,
+                    1,
+                ));
+            }
             rows[index] = new_row.clone();
             affected += 1;
             inserted_rows.push(new_row.clone());
@@ -2896,7 +2959,32 @@ impl Engine {
             return Ok(());
         }
 
+        let instead_triggers = self.instead_of_triggers(session, &target, TriggerEvent::Update);
+        if !instead_triggers.is_empty() {
+            let target_table = self.materialize_target_for_instead_of(session, &target)?;
+            let (deleted, inserted) =
+                self.build_instead_of_update_rows(session, &target_table, update)?;
+            let updated_columns: std::collections::BTreeSet<String> = update
+                .assignments
+                .iter()
+                .map(|assignment| normalize(&assignment.target))
+                .collect();
+            self.fire_triggers_for_table(
+                session,
+                &target_table,
+                &instead_triggers,
+                &inserted,
+                &deleted,
+                &updated_columns,
+            )?;
+            self.finish_mutation(session, outcome, inserted.len(), None);
+            return Ok(());
+        }
+
         let triggers = self.after_triggers(session, &target, TriggerEvent::Update);
+        let has_cascade = self.has_cascade_update_children(session, &target);
+        let cascade_rollback =
+            has_cascade.then(|| self.catalog().database(&session.database).cloned());
         let database_name = Self::database_name(session);
         let mutation = self.with_write(session, |catalog, session| {
             let database = catalog
@@ -2924,6 +3012,18 @@ impl Engine {
         })?;
         session.touch_table(&target);
         self.record_update_undo(session, &target, &mutation.deleted, &mutation.inserted);
+        if has_cascade
+            && let Err(error) =
+                self.cascade_update_rows(session, &target, &mutation.deleted, &mutation.inserted)
+        {
+            if let Some(Some(before)) = cascade_rollback {
+                self.catalog
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert_database(before);
+            }
+            return Err(error);
+        }
         for (variable, value) in &mutation.variables {
             // The IR stores variable names without their sigil.
             session.set_variable(variable.trim_start_matches('@'), value.clone());
@@ -3171,7 +3271,7 @@ impl Engine {
         update: &Update,
     ) -> Result<Mutation, EngineError> {
         if !update.from.is_empty() {
-            return self.apply_update_from(session, database, table, update);
+            return self.apply_update_from(session, database, table, resolver, update);
         }
         let limit = self.row_limit(session, update.limit.as_ref())?;
         let (assignments, variables) = split_update_assignments(table, update)?;
@@ -3223,6 +3323,7 @@ impl Engine {
                 };
                 new_row[*index] = self.column_value(session, table, *index, value, "UPDATE")?;
             }
+            self.check_check_constraints(session, database, table, &new_row, "UPDATE")?;
             self.check_foreign_keys(
                 session,
                 table,
@@ -3231,9 +3332,8 @@ impl Engine {
                 &mut parent_keys,
                 "UPDATE",
             )?;
-            if self.parent_key_changed(table, old_row, &new_row, resolver)
-                && let Some((constraint, child_table, child_column)) =
-                    self.blocking_reference(table, old_row, resolver)?
+            if let Some((constraint, child_table, child_column)) =
+                self.blocking_reference_for_update(table, old_row, &new_row, resolver)?
             {
                 return Err(EngineError::reference_constraint(
                     "UPDATE",
@@ -3308,6 +3408,23 @@ impl Engine {
             table.rows.clone_from(&mutation.rows);
             session.store_scoped_table(kind, &delete.table, table);
             self.finish_mutation(session, outcome, mutation.affected, mutation.output);
+            return Ok(());
+        }
+
+        let instead_triggers =
+            self.instead_of_triggers(session, &delete.table, TriggerEvent::Delete);
+        if !instead_triggers.is_empty() {
+            let target_table = self.materialize_target_for_instead_of(session, &delete.table)?;
+            let deleted = self.build_instead_of_delete_rows(session, &target_table, delete)?;
+            self.fire_triggers_for_table(
+                session,
+                &target_table,
+                &instead_triggers,
+                &[],
+                &deleted,
+                &std::collections::BTreeSet::new(),
+            )?;
+            self.finish_mutation(session, outcome, deleted.len(), None);
             return Ok(());
         }
 
@@ -3677,16 +3794,44 @@ impl Engine {
         self.with_write(session, |catalog, session| {
             // A schema change holds the table exclusively until its
             // transaction ends, as SQL Server's schema-modification lock does.
-            if let Some(table) = catalog
+            let prev_checks = if let Some(table) = catalog
                 .database(&database_name)
                 .and_then(|database| database.table(&alter.table))
             {
                 self.lock_schema(session, table)?;
+                table.checks.len()
+            } else {
+                0
+            };
+            if alter.with_check {
+                let mut preview_db = catalog
+                    .database(&database_name)
+                    .cloned()
+                    .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
+                ddl::alter_table(&mut preview_db, alter, 1)?;
+                if let Some(updated_table) = preview_db.table(&alter.table)
+                    && updated_table.checks.len() > prev_checks
+                {
+                    let new_checks = &updated_table.checks[prev_checks..];
+                    for row in &updated_table.rows {
+                        self.check_check_slice(
+                            session,
+                            &preview_db,
+                            updated_table,
+                            new_checks,
+                            row,
+                            "ALTER TABLE",
+                        )?;
+                    }
+                }
+                catalog.insert_database(preview_db);
+                Ok(())
+            } else {
+                let database = catalog
+                    .database_mut(&database_name)
+                    .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
+                ddl::alter_table(database, alter, 1)
             }
-            let database = catalog
-                .database_mut(&database_name)
-                .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
-            ddl::alter_table(database, alter, 1)
         })?;
         session.touch_table(&alter.table);
         session.row_count = 0;
@@ -3872,6 +4017,57 @@ impl Engine {
     /// Checks `row`'s foreign keys against their parent tables. `parent_keys`
     /// holds each parent's key set for the rest of the statement, which reads
     /// the catalog as it was when the statement started.
+    fn check_check_constraints(
+        &self,
+        session: &Session,
+        database: &Database,
+        table: &Table,
+        row: &[SqlValue],
+        statement: &str,
+    ) -> Result<(), EngineError> {
+        if table.checks.is_empty() || table.constraints_disabled(None) {
+            return Ok(());
+        }
+        self.check_check_slice(session, database, table, &table.checks, row, statement)
+    }
+
+    fn check_check_slice(
+        &self,
+        session: &Session,
+        database: &Database,
+        table: &Table,
+        checks: &[crate::catalog::CheckConstraint],
+        row: &[SqlValue],
+        statement: &str,
+    ) -> Result<(), EngineError> {
+        let scope = RowScope {
+            columns: &table.columns,
+            values: row,
+            qualifier: &table.name,
+            database,
+            inserted: None,
+            deleted: None,
+        };
+        for check in checks {
+            if table.constraints_disabled(Some(&check.name)) {
+                continue;
+            }
+            let value = self.eval_scoped(session, &check.expr, Some(&scope))?;
+            // SQL three-valued logic: TRUE and UNKNOWN (NULL) satisfy CHECK; only FALSE fails.
+            if value.as_sql_bool() == Some(false) {
+                return Err(EngineError::check_constraint(
+                    statement,
+                    &check.name,
+                    &session.database,
+                    &table.qualified_name(),
+                    check.column.as_deref(),
+                    1,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn check_foreign_keys(
         &self,
         session: &Session,
@@ -4040,15 +4236,18 @@ impl Engine {
         Ok(None)
     }
 
-    fn parent_key_changed(
+    fn blocking_reference_for_update(
         &self,
         table: &Table,
         old_row: &[SqlValue],
         new_row: &[SqlValue],
         resolver: &Resolver<'_>,
-    ) -> bool {
-        for (_, foreign_key, _) in self.referencing_tables(table, resolver) {
-            let columns = if foreign_key.referenced_columns.is_empty() {
+    ) -> Result<Option<(String, String, String)>, EngineError> {
+        for (child, foreign_key, child_column) in self.referencing_tables(table, resolver) {
+            if foreign_key.on_update_cascade {
+                continue;
+            }
+            let parent_columns = if foreign_key.referenced_columns.is_empty() {
                 table
                     .primary_key
                     .as_ref()
@@ -4057,15 +4256,292 @@ impl Engine {
             } else {
                 foreign_key.referenced_columns.clone()
             };
-            for column in columns {
-                if let Some(index) = table.column_index(&column)
-                    && !values_equal(&old_row[index], &new_row[index])
-                {
-                    return true;
-                }
+            let changed = parent_columns.iter().any(|column| {
+                table
+                    .column_index(column)
+                    .is_some_and(|index| !values_equal(&old_row[index], &new_row[index]))
+            });
+            if !changed {
+                continue;
+            }
+            let parent_values = parent_columns
+                .iter()
+                .map(|column| {
+                    table
+                        .column_index(column)
+                        .map(|index| old_row[index].clone())
+                        .ok_or_else(|| invalid_column(column))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if parent_values.iter().any(SqlValue::is_null) {
+                continue;
+            }
+            let child_indexes = foreign_key
+                .columns
+                .iter()
+                .map(|column| {
+                    child
+                        .column_index(column)
+                        .ok_or_else(|| invalid_column(column))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let blocked = child.rows.iter().any(|child_row| {
+                child_indexes
+                    .iter()
+                    .zip(&parent_values)
+                    .all(|(index, value)| {
+                        !child_row[*index].is_null() && values_equal(&child_row[*index], value)
+                    })
+            });
+            if blocked {
+                return Ok(Some((
+                    foreign_key.name.clone().unwrap_or_default(),
+                    format!("dbo.{}", child.name),
+                    child_column,
+                )));
             }
         }
-        false
+        Ok(None)
+    }
+
+    fn has_cascade_update_children(&self, session: &Session, parent: &str) -> bool {
+        let catalog = self.catalog();
+        let Some(database) = catalog.database(&Self::database_name(session)) else {
+            return false;
+        };
+        let target = resolve_name(parent);
+        database.tables().any(|child| {
+            !child.constraints_disabled(None)
+                && child.foreign_keys.iter().any(|fk| {
+                    fk.on_update_cascade
+                        && !child.constraints_disabled(fk.name.as_deref())
+                        && resolve_name(&fk.referenced_table).eq_ignore_ascii_case(target)
+                })
+        })
+    }
+
+    /// Propagates parent key updates to child tables declared with
+    /// `ON UPDATE CASCADE`, recursively, enforcing child constraints and firing
+    /// child `AFTER UPDATE` triggers.
+    fn cascade_update_rows(
+        &self,
+        session: &mut Session,
+        parent: &str,
+        old_rows: &[Vec<SqlValue>],
+        new_rows: &[Vec<SqlValue>],
+    ) -> Result<(), EngineError> {
+        self.cascade_update_into(session, parent, old_rows, new_rows, 0)
+    }
+
+    fn cascade_update_into(
+        &self,
+        session: &mut Session,
+        parent: &str,
+        old_rows: &[Vec<SqlValue>],
+        new_rows: &[Vec<SqlValue>],
+        depth: usize,
+    ) -> Result<(), EngineError> {
+        if old_rows.is_empty() || depth > 16 {
+            return Ok(());
+        }
+        let database_name = Self::database_name(session);
+        let plans: Vec<(String, Vec<String>, Vec<String>)> = {
+            let catalog = self.catalog();
+            let Some(database) = catalog.database(&database_name) else {
+                return Ok(());
+            };
+            let Some(parent_table) = database.table(parent) else {
+                return Ok(());
+            };
+            let mut plans = Vec::new();
+            for child in database.tables() {
+                if child.constraints_disabled(None) {
+                    continue;
+                }
+                for foreign_key in &child.foreign_keys {
+                    if !foreign_key.on_update_cascade
+                        || child.constraints_disabled(foreign_key.name.as_deref())
+                        || !resolve_name(&foreign_key.referenced_table)
+                            .eq_ignore_ascii_case(resolve_name(parent))
+                    {
+                        continue;
+                    }
+                    let parent_columns = if foreign_key.referenced_columns.is_empty() {
+                        parent_table
+                            .primary_key
+                            .as_ref()
+                            .map(|key| key.columns.clone())
+                            .unwrap_or_default()
+                    } else {
+                        foreign_key.referenced_columns.clone()
+                    };
+                    plans.push((
+                        child.name.clone(),
+                        foreign_key.columns.clone(),
+                        parent_columns,
+                    ));
+                }
+            }
+            plans
+        };
+        for (child_name, child_columns, parent_columns) in plans {
+            let parent_indices: Vec<usize> = {
+                let catalog = self.catalog();
+                let Some(database) = catalog.database(&database_name) else {
+                    return Ok(());
+                };
+                let Some(parent_table) = database.table(parent) else {
+                    return Ok(());
+                };
+                parent_columns
+                    .iter()
+                    .map(|column| {
+                        parent_table
+                            .column_index(column)
+                            .ok_or_else(|| invalid_column(column))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let key_pairs: Vec<(Vec<SqlValue>, Vec<SqlValue>)> = old_rows
+                .iter()
+                .zip(new_rows)
+                .filter_map(|(old_row, new_row)| {
+                    let old_key: Vec<SqlValue> = parent_indices
+                        .iter()
+                        .map(|index| old_row.get(*index).cloned().unwrap_or(SqlValue::Null))
+                        .collect();
+                    if old_key.iter().any(SqlValue::is_null) {
+                        return None;
+                    }
+                    let new_key: Vec<SqlValue> = parent_indices
+                        .iter()
+                        .map(|index| new_row.get(*index).cloned().unwrap_or(SqlValue::Null))
+                        .collect();
+                    let changed = old_key
+                        .iter()
+                        .zip(&new_key)
+                        .any(|(old_val, new_val)| !values_equal(old_val, new_val));
+                    changed.then_some((old_key, new_key))
+                })
+                .collect();
+            if key_pairs.is_empty() {
+                continue;
+            }
+            let updated = self.with_write(session, |catalog, session| {
+                let database = catalog
+                    .database(&database_name)
+                    .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
+                let mut child = database
+                    .table(&child_name)
+                    .cloned()
+                    .ok_or_else(|| EngineError::invalid_object(&child_name, 1))?;
+                let child_indices = child_columns
+                    .iter()
+                    .map(|column| {
+                        child
+                            .column_index(column)
+                            .ok_or_else(|| invalid_column(column))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let resolver = Resolver {
+                    catalog: Some(catalog),
+                    temp: Some(&session.temp_tables),
+                    database: &session.database,
+                };
+                let mut rows = Vec::with_capacity(child.rows.len());
+                let mut changed = vec![false; child.rows.len()];
+                let mut child_deleted = Vec::new();
+                let mut child_inserted = Vec::new();
+                let mut parent_keys = ParentKeys::new();
+                for (position, old_row) in child.rows.iter().enumerate() {
+                    let matched = key_pairs.iter().find(|(old_key, _)| {
+                        child_indices.iter().zip(old_key).all(|(index, value)| {
+                            old_row.get(*index).is_some_and(|candidate| {
+                                !candidate.is_null() && values_equal(candidate, value)
+                            })
+                        })
+                    });
+                    let Some((_, new_key)) = matched else {
+                        rows.push(old_row.clone());
+                        continue;
+                    };
+                    let mut new_row = old_row.clone();
+                    for (child_idx, new_val) in child_indices.iter().zip(new_key) {
+                        new_row[*child_idx] = self.column_value(
+                            session,
+                            &child,
+                            *child_idx,
+                            new_val.clone(),
+                            "UPDATE",
+                        )?;
+                    }
+                    self.check_check_constraints(session, database, &child, &new_row, "UPDATE")?;
+                    self.check_foreign_keys(
+                        session,
+                        &child,
+                        &new_row,
+                        &resolver,
+                        &mut parent_keys,
+                        "UPDATE",
+                    )?;
+                    if let Some((constraint, grandchild_table, grandchild_column)) =
+                        self.blocking_reference_for_update(&child, old_row, &new_row, &resolver)?
+                    {
+                        return Err(EngineError::reference_constraint(
+                            "UPDATE",
+                            &constraint,
+                            &session.database,
+                            &grandchild_table,
+                            &grandchild_column,
+                            1,
+                        ));
+                    }
+                    changed[position] = true;
+                    child_deleted.push(old_row.clone());
+                    child_inserted.push(new_row.clone());
+                    rows.push(new_row);
+                }
+                if child_inserted.is_empty() {
+                    return Ok(None);
+                }
+                self.check_unique_updates(&child, &rows, &changed)?;
+                self.lock_write(session, &child, &child_deleted, &child_inserted)?;
+                child.rows = rows;
+                catalog
+                    .database_mut(&database_name)
+                    .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?
+                    .insert_table(child);
+                Ok(Some((child_deleted, child_inserted)))
+            })?;
+            let Some((child_deleted, child_inserted)) = updated else {
+                continue;
+            };
+            session.touch_table(&child_name);
+            self.record_update_undo(session, &child_name, &child_deleted, &child_inserted);
+            let child_triggers = self.after_triggers(session, &child_name, TriggerEvent::Update);
+            if !child_triggers.is_empty() {
+                let updated_columns: std::collections::BTreeSet<String> = child_columns
+                    .iter()
+                    .map(|column| normalize(column))
+                    .collect();
+                self.fire_triggers(
+                    session,
+                    &child_name,
+                    &child_triggers,
+                    &child_inserted,
+                    &child_deleted,
+                    &updated_columns,
+                )?;
+            }
+            self.cascade_update_into(
+                session,
+                &child_name,
+                &child_deleted,
+                &child_inserted,
+                depth + 1,
+            )?;
+        }
+        Ok(())
     }
 
     /// Deletes the rows `ON DELETE CASCADE` foreign keys attach to the rows
@@ -4343,7 +4819,10 @@ impl Engine {
                         TriggerEvent::Delete,
                     ]
                     .into_iter()
-                    .any(|event| !database.triggers_for(table, event).is_empty())
+                    .any(|event| {
+                        !database.triggers_for(table, event).is_empty()
+                            || !database.instead_of_triggers_for(table, event).is_empty()
+                    })
                 });
         if !implicit {
             return statement(session);
@@ -4387,6 +4866,255 @@ impl Engine {
             .collect()
     }
 
+    fn instead_of_triggers(
+        &self,
+        session: &Session,
+        target: &str,
+        event: TriggerEvent,
+    ) -> Vec<Trigger> {
+        let nesting_off = session
+            .options
+            .get("nested_triggers")
+            .and_then(SqlValue::as_sql_bool)
+            == Some(false);
+        if session.trigger_depth > 0 && nesting_off {
+            return Vec::new();
+        }
+        let catalog = self.catalog();
+        let Some(database) = catalog.database(&session.database) else {
+            return Vec::new();
+        };
+        database
+            .instead_of_triggers_for(target, event)
+            .into_iter()
+            .filter(|trigger| !session.active_triggers.contains(&normalize(&trigger.name)))
+            .cloned()
+            .collect()
+    }
+
+    /// Returns a [`Table`] representing either a base table or a materialized
+    /// view, used to build `inserted`/`deleted` rows for `INSTEAD OF` triggers.
+    fn materialize_target_for_instead_of(
+        &self,
+        session: &mut Session,
+        target: &str,
+    ) -> Result<Table, EngineError> {
+        let view = {
+            let catalog = self.catalog();
+            let database = catalog
+                .database(&session.database)
+                .ok_or_else(|| EngineError::unknown_database(&session.database, 1))?;
+            if let Some(table) = database.table(target) {
+                return Ok(table.clone());
+            }
+            database.view(target).cloned()
+        };
+        let Some(view) = view else {
+            return Err(EngineError::invalid_object(target, 1));
+        };
+        let result = self.execute_query(session, &view.query)?;
+        let columns: Vec<TableColumn> = result
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                let name = view
+                    .columns
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| column.name.clone());
+                TableColumn::nullable(name, column.data_type)
+            })
+            .collect();
+        let mut table = Table::new(view.schema, view.name, columns);
+        table.rows = result.rows;
+        Ok(table)
+    }
+
+    /// Computes the attempted `inserted` rows for an `INSTEAD OF INSERT`
+    /// trigger without enforcing base-table constraints or mutating the table.
+    fn build_instead_of_insert_rows(
+        &self,
+        session: &Session,
+        table: &Table,
+        insert: &Insert,
+    ) -> Result<Vec<Vec<SqlValue>>, EngineError> {
+        let defaults_only = matches!(&insert.source, InsertSource::DefaultValues);
+        let targets = if defaults_only {
+            Vec::new()
+        } else if insert.columns.is_empty() {
+            let identity_index = table.identity_column();
+            (0..table.columns.len())
+                .filter(|index| Some(*index) != identity_index)
+                .collect()
+        } else {
+            insert
+                .columns
+                .iter()
+                .map(|column| {
+                    table
+                        .column_index(column)
+                        .ok_or_else(|| invalid_column(column))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let supplied_rows = match &insert.source {
+            InsertSource::Values(rows) => rows.clone(),
+            InsertSource::DefaultValues => vec![Vec::new()],
+            InsertSource::Exec(_) | InsertSource::ExecDynamic(_) | InsertSource::Query(_) => {
+                Vec::new()
+            }
+        };
+        let catalog = self.catalog();
+        let database = catalog
+            .database(&session.database)
+            .ok_or_else(|| EngineError::unknown_database(&session.database, 1))?;
+        let identity_index = table.identity_column();
+        let mut rows = Vec::with_capacity(supplied_rows.len());
+        for supplied in supplied_rows {
+            if supplied.len() != targets.len() {
+                return Err(EngineError::column_count(1));
+            }
+            let mut row = vec![SqlValue::Null; table.columns.len()];
+            let mut provided = vec![false; table.columns.len()];
+            for (index, expr) in targets.iter().zip(&supplied) {
+                let value = if is_default_keyword(expr) {
+                    match &table.columns[*index].default {
+                        Some(default) => {
+                            relational::eval_row(session, database, default, &[], &[], "")?
+                        }
+                        None => SqlValue::Null,
+                    }
+                } else {
+                    match expr {
+                        Expr::Literal(value) => value.clone(),
+                        expr => relational::eval_row(session, database, expr, &[], &[], "")?,
+                    }
+                };
+                row[*index] = self.coerce(value, table.columns[*index].data_type)?;
+                provided[*index] = true;
+            }
+            for index in 0..table.columns.len() {
+                if provided[index] {
+                    continue;
+                }
+                if Some(index) == identity_index {
+                    row[index] = self
+                        .coerce(SqlValue::Int(0), table.columns[index].data_type)
+                        .unwrap_or(SqlValue::Null);
+                    continue;
+                }
+                let value = match &table.columns[index].default {
+                    Some(default) => {
+                        relational::eval_row(session, database, default, &[], &[], "")?
+                    }
+                    None => SqlValue::Null,
+                };
+                row[index] = self.coerce(value, table.columns[index].data_type)?;
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
+    /// Computes `(deleted, inserted)` rows for an `INSTEAD OF UPDATE` trigger
+    /// without enforcing base-table constraints or mutating the table.
+    fn build_instead_of_update_rows(
+        &self,
+        session: &Session,
+        table: &Table,
+        update: &Update,
+    ) -> Result<RowDelta, EngineError> {
+        let catalog = self.catalog();
+        let database = catalog
+            .database(&session.database)
+            .ok_or_else(|| EngineError::unknown_database(&session.database, 1))?;
+        let limit = self.row_limit(session, update.limit.as_ref())?;
+        let (assignments, _) = split_update_assignments(table, update)?;
+        let mut deleted = Vec::new();
+        let mut inserted = Vec::new();
+        for old_row in &table.rows {
+            if crate::activity::is_cancelled(session.id) {
+                return Err(EngineError::cancelled());
+            }
+            let old_scope = RowScope {
+                columns: &table.columns,
+                values: old_row,
+                qualifier: &table.name,
+                database,
+                inserted: None,
+                deleted: None,
+            };
+            let matches = match &update.selection {
+                Some(predicate) => self
+                    .eval_scoped(session, predicate, Some(&old_scope))?
+                    .as_sql_bool()
+                    .unwrap_or(false),
+                None => true,
+            };
+            if !matches || limit.is_some_and(|limit| inserted.len() >= limit) {
+                continue;
+            }
+            let mut new_row = old_row.clone();
+            for (index, expr) in &assignments {
+                let value = if is_default_keyword(expr) {
+                    match &table.columns[*index].default {
+                        Some(default) => {
+                            relational::eval_row(session, database, default, &[], &[], "")?
+                        }
+                        None => SqlValue::Null,
+                    }
+                } else {
+                    self.eval_scoped(session, expr, Some(&old_scope))?
+                };
+                new_row[*index] = self.coerce(value, table.columns[*index].data_type)?;
+            }
+            deleted.push(old_row.clone());
+            inserted.push(new_row);
+        }
+        Ok((deleted, inserted))
+    }
+
+    /// Computes `deleted` rows for an `INSTEAD OF DELETE` trigger without
+    /// modifying the base table or checking foreign-key references.
+    fn build_instead_of_delete_rows(
+        &self,
+        session: &Session,
+        table: &Table,
+        delete: &Delete,
+    ) -> Result<Vec<Vec<SqlValue>>, EngineError> {
+        let catalog = self.catalog();
+        let database = catalog
+            .database(&session.database)
+            .ok_or_else(|| EngineError::unknown_database(&session.database, 1))?;
+        let limit = self.row_limit(session, delete.limit.as_ref())?;
+        let mut deleted = Vec::new();
+        for row in &table.rows {
+            if crate::activity::is_cancelled(session.id) {
+                return Err(EngineError::cancelled());
+            }
+            let scope = RowScope {
+                columns: &table.columns,
+                values: row,
+                qualifier: &table.name,
+                database,
+                inserted: None,
+                deleted: None,
+            };
+            let matches = match &delete.selection {
+                Some(predicate) => self
+                    .eval_scoped(session, predicate, Some(&scope))?
+                    .as_sql_bool()
+                    .unwrap_or(false),
+                None => true,
+            };
+            if matches && !limit.is_some_and(|limit| deleted.len() >= limit) {
+                deleted.push(row.clone());
+            }
+        }
+        Ok(deleted)
+    }
+
     /// Runs `trigger`'s body once, with `inserted`/`deleted` set to the
     /// statement's affected rows.
     ///
@@ -4404,6 +5132,36 @@ impl Engine {
         if triggers.is_empty() {
             return Ok(());
         }
+        let Some(table) = self
+            .catalog()
+            .database(&session.database)
+            .and_then(|database| database.table(table_name))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        self.fire_triggers_for_table(
+            session,
+            &table,
+            triggers,
+            inserted,
+            deleted,
+            updated_columns,
+        )
+    }
+
+    fn fire_triggers_for_table(
+        &self,
+        session: &mut Session,
+        table: &Table,
+        triggers: &[Trigger],
+        inserted: &[Vec<SqlValue>],
+        deleted: &[Vec<SqlValue>],
+        updated_columns: &std::collections::BTreeSet<String>,
+    ) -> Result<(), EngineError> {
+        if triggers.is_empty() {
+            return Ok(());
+        }
         if session.trigger_depth >= MAX_TRIGGER_NESTING {
             return Err(EngineError::new(
                 217,
@@ -4413,17 +5171,9 @@ impl Engine {
                 1,
             ));
         }
-        let Some(table) = self
-            .catalog()
-            .database(&session.database)
-            .and_then(|database| database.table(table_name))
-            .cloned()
-        else {
-            return Ok(());
-        };
 
-        let inserted_relation = trigger_relation("inserted", &table, inserted);
-        let deleted_relation = trigger_relation("deleted", &table, deleted);
+        let inserted_relation = trigger_relation("inserted", table, inserted);
+        let deleted_relation = trigger_relation("deleted", table, deleted);
         let previous_inserted = session
             .trigger_tables
             .insert("inserted".to_owned(), inserted_relation);
