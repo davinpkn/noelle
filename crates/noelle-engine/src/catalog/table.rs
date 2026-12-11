@@ -158,9 +158,9 @@ pub struct Table {
     pub foreign_keys: Vec<ForeignKey>,
     pub checks: Vec<CheckConstraint>,
     pub indexes: Vec<Index>,
-    /// Constraints disabled with `ALTER TABLE … NOCHECK CONSTRAINT`; `"*"` is
-    /// the `ALL` form. SQL Server stops enforcing them until they are enabled
-    /// again.
+    /// Constraints disabled with `ALTER TABLE … NOCHECK CONSTRAINT`, by name.
+    /// The `ALL` form expands to every constraint that exists at that moment,
+    /// so a constraint added later starts enabled.
     disabled_constraints: BTreeSet<String>,
     /// Next value per identity column, keyed by column position.
     identity_next: BTreeMap<usize, i64>,
@@ -238,9 +238,29 @@ impl Table {
 
     /// Turns foreign-key enforcement off for `name`, or for every constraint
     /// when `name` is `None` (`NOCHECK CONSTRAINT ALL`).
+    ///
+    /// `ALL` records the constraints that exist now rather than a sentinel:
+    /// a constraint added later is a new object and starts enabled.
     pub fn disable_constraints(&mut self, name: Option<&str>) {
-        let key = name.map_or_else(|| "*".to_owned(), constraint_key);
-        self.disabled_constraints.insert(key);
+        match name {
+            Some(name) => {
+                self.disabled_constraints.insert(constraint_key(name));
+            }
+            None => {
+                self.disabled_constraints.clear();
+                for (index, foreign_key) in self.foreign_keys.iter().enumerate() {
+                    let key = foreign_key
+                        .name
+                        .as_deref()
+                        .map_or_else(|| format!("#fk:{index}"), constraint_key);
+                    self.disabled_constraints.insert(key);
+                }
+                for check in &self.checks {
+                    self.disabled_constraints
+                        .insert(constraint_key(&check.name));
+                }
+            }
+        }
     }
 
     /// Re-enables the constraints disabled by [`Table::disable_constraints`].
@@ -255,11 +275,28 @@ impl Table {
         }
     }
 
-    /// Whether `name`, or every constraint when `name` is `None`, is off.
+    /// Whether `name` is off. With `None`, true only when every constraint
+    /// that exists is off (the `ALL` form).
     #[must_use]
     pub fn constraints_disabled(&self, name: Option<&str>) -> bool {
-        self.disabled_constraints.contains("*")
-            || name.is_some_and(|name| self.disabled_constraints.contains(&constraint_key(name)))
+        match name {
+            Some(name) => self.disabled_constraints.contains(&constraint_key(name)),
+            None => {
+                let all_checks = self
+                    .checks
+                    .iter()
+                    .all(|check| self.constraints_disabled(Some(&check.name)));
+                let all_foreign_keys = self.foreign_keys.iter().enumerate().all(|(index, fk)| {
+                    fk.name.as_deref().map_or_else(
+                        || self.disabled_constraints.contains(&format!("#fk:{index}")),
+                        |name| self.constraints_disabled(Some(name)),
+                    )
+                });
+                (!self.checks.is_empty() || !self.foreign_keys.is_empty())
+                    && all_checks
+                    && all_foreign_keys
+            }
+        }
     }
 
     /// The single identity column, if the table declares one.

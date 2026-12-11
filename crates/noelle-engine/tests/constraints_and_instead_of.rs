@@ -796,3 +796,171 @@ fn disabled_instead_of_trigger_falls_back_to_base_dml() {
         ]]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Review regressions: joined INSTEAD OF DML, NOCHECK ALL, trigger uniqueness
+// ---------------------------------------------------------------------------
+
+#[test]
+fn instead_of_update_from_source_uses_the_joined_value() {
+    let engine = engine();
+    let mut session = session();
+
+    exec(
+        &engine,
+        &mut session,
+        "CREATE TABLE dbo.base (id int PRIMARY KEY, v int);
+         CREATE TABLE dbo.src (id int PRIMARY KEY, v int);
+         CREATE TABLE dbo.audit (id int, v int);
+         INSERT INTO dbo.base VALUES (1, 10);
+         INSERT INTO dbo.src VALUES (1, 99);
+         CREATE VIEW dbo.vb AS SELECT id, v FROM dbo.base;",
+    );
+    exec(
+        &engine,
+        &mut session,
+        "CREATE TRIGGER trg_vb_upd ON dbo.vb INSTEAD OF UPDATE AS
+         BEGIN
+             INSERT INTO dbo.audit SELECT id, v FROM inserted;
+         END",
+    );
+
+    exec(
+        &engine,
+        &mut session,
+        "UPDATE vb SET v = s.v
+         FROM dbo.vb vb JOIN dbo.src s ON s.id = vb.id",
+    );
+
+    // The old bug resolved s.v to vb.v and logged 10.
+    assert_eq!(
+        exec(&engine, &mut session, "SELECT id, v FROM dbo.audit").result_sets[0].rows,
+        vec![vec![SqlValue::Int(1), SqlValue::Int(99)]]
+    );
+    // INSTEAD OF still skips the base update.
+    assert_eq!(
+        exec(&engine, &mut session, "SELECT v FROM dbo.base WHERE id = 1").result_sets[0].rows,
+        vec![vec![SqlValue::Int(10)]]
+    );
+}
+
+#[test]
+fn instead_of_delete_from_join_deletes_only_the_matched_rows() {
+    let engine = engine();
+    let mut session = session();
+
+    exec(
+        &engine,
+        &mut session,
+        "CREATE TABLE dbo.base (id int PRIMARY KEY, v int);
+         CREATE TABLE dbo.filter (id int PRIMARY KEY);
+         INSERT INTO dbo.base VALUES (1, 10), (2, 20), (3, 30);
+         INSERT INTO dbo.filter VALUES (1);
+         CREATE VIEW dbo.vb AS SELECT id, v FROM dbo.base;",
+    );
+    exec(
+        &engine,
+        &mut session,
+        "CREATE TRIGGER trg_vb_del ON dbo.vb INSTEAD OF DELETE AS
+         BEGIN
+             DELETE FROM dbo.base WHERE id IN (SELECT id FROM deleted);
+         END",
+    );
+
+    exec(
+        &engine,
+        &mut session,
+        "DELETE vb FROM dbo.vb vb JOIN dbo.filter f ON f.id = vb.id",
+    );
+
+    // The old bug dropped the join and reported every base row as deleted.
+    assert_eq!(
+        exec(&engine, &mut session, "SELECT id FROM dbo.base ORDER BY id").result_sets[0].rows,
+        vec![vec![SqlValue::Int(2)], vec![SqlValue::Int(3)]]
+    );
+}
+
+#[test]
+fn nocheck_all_does_not_disable_a_constraint_added_later() {
+    let engine = engine();
+    let mut session = session();
+
+    exec(
+        &engine,
+        &mut session,
+        "CREATE TABLE dbo.n (id int PRIMARY KEY, a int);
+         ALTER TABLE dbo.n NOCHECK CONSTRAINT ALL;
+         INSERT INTO dbo.n VALUES (0, -1);",
+    );
+
+    // WITH CHECK ADD must scan the existing bad row and fail.
+    let err = exec_err(
+        &engine,
+        &mut session,
+        "ALTER TABLE dbo.n WITH CHECK ADD CONSTRAINT ck_n CHECK (a > 0)",
+    );
+    assert_eq!(err.number, 547);
+
+    // ADD with NOCHECK keeps the row but must still enforce new writes.
+    exec(
+        &engine,
+        &mut session,
+        "ALTER TABLE dbo.n WITH NOCHECK ADD CONSTRAINT ck_n CHECK (a > 0)",
+    );
+    let err = exec_err(&engine, &mut session, "INSERT INTO dbo.n VALUES (1, -2)");
+    assert_eq!(err.number, 547);
+    exec(&engine, &mut session, "INSERT INTO dbo.n VALUES (2, 3)");
+}
+
+#[test]
+fn with_check_check_constraint_validates_after_nocheck_all() {
+    let engine = engine();
+    let mut session = session();
+
+    exec(
+        &engine,
+        &mut session,
+        "CREATE TABLE dbo.u (
+             id int PRIMARY KEY,
+             a int CONSTRAINT ck_u CHECK (a > 0)
+         );
+         ALTER TABLE dbo.u NOCHECK CONSTRAINT ALL;
+         INSERT INTO dbo.u VALUES (1, -1);",
+    );
+
+    let err = exec_err(
+        &engine,
+        &mut session,
+        "ALTER TABLE dbo.u WITH CHECK CHECK CONSTRAINT ck_u",
+    );
+    assert_eq!(err.number, 547);
+}
+
+#[test]
+fn a_second_instead_of_trigger_for_the_same_event_reports_2111() {
+    let engine = engine();
+    let mut session = session();
+
+    exec(
+        &engine,
+        &mut session,
+        "CREATE TABLE dbo.dup (id int PRIMARY KEY);",
+    );
+    exec(
+        &engine,
+        &mut session,
+        "CREATE TRIGGER trg_dup_1 ON dbo.dup INSTEAD OF INSERT AS
+         BEGIN
+             SET NOCOUNT ON
+         END",
+    );
+    let err = exec_err(
+        &engine,
+        &mut session,
+        "CREATE TRIGGER trg_dup_2 ON dbo.dup INSTEAD OF INSERT AS
+         BEGIN
+             SET NOCOUNT ON
+         END",
+    );
+    assert_eq!(err.number, 2111);
+}

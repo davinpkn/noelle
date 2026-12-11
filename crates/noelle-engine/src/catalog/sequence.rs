@@ -101,6 +101,41 @@ impl Sequence {
         }
     }
 
+    /// Returns a copy with new ALTER SEQUENCE metadata that still shares the
+    /// runtime counter. Sequence values are non-transactional, so rolling the
+    /// ALTER back must restore the old definition without re-issuing values.
+    #[must_use]
+    pub(crate) fn with_metadata(
+        &self,
+        start_value: i128,
+        increment: i128,
+        min_value: i128,
+        max_value: i128,
+        is_cycling: bool,
+        is_cached: bool,
+    ) -> Self {
+        Self {
+            schema: self.schema.clone(),
+            name: self.name.clone(),
+            data_type: self.data_type,
+            start_value,
+            increment,
+            min_value,
+            max_value,
+            is_cycling,
+            is_cached,
+            runtime: Arc::clone(&self.runtime),
+        }
+    }
+
+    /// Moves the shared counter to `value` for `ALTER SEQUENCE … RESTART`.
+    pub(crate) fn restart_runtime(&self, value: i128) {
+        let mut runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+        runtime.current_value = value;
+        runtime.has_started = false;
+        runtime.is_exhausted = false;
+    }
+
     #[must_use]
     pub fn qualified_name(&self) -> String {
         format!("{}.{}", self.schema, self.name)
@@ -147,17 +182,6 @@ impl Sequence {
         }
         runtime.is_exhausted = false;
         Ok(self.to_sql_value(runtime.current_value))
-    }
-
-    /// Snapshot of `(current_value, has_started, is_exhausted)`.
-    #[must_use]
-    pub(crate) fn runtime_state(&self) -> (i128, bool, bool) {
-        let runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
-        (
-            runtime.current_value,
-            runtime.has_started,
-            runtime.is_exhausted,
-        )
     }
 
     /// The current value reported by `sys.sequences.current_value`.

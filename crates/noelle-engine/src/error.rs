@@ -339,6 +339,33 @@ impl EngineError {
         )
     }
 
+    /// Msg 3931 — savepoint rollback on a doomed transaction.
+    #[must_use]
+    pub fn transaction_uncommittable_savepoint(line: u32) -> Self {
+        Self::new(
+            39_31,
+            16,
+            1,
+            "The current transaction cannot be committed and cannot be rolled back to a \
+             savepoint. Roll back the entire transaction.",
+            line,
+        )
+    }
+
+    /// Msg 3998 — a doomed transaction outlived its batch, so it was rolled
+    /// back before the next request.
+    #[must_use]
+    pub fn transaction_rolled_back_at_batch_end(line: u32) -> Self {
+        Self::new(
+            39_98,
+            16,
+            1,
+            "Uncommittable transaction is detected at the end of the batch. The \
+             transaction is rolled back.",
+            line,
+        )
+    }
+
     /// Msg 443 — a scalar function attempted a side-effecting statement.
     #[must_use]
     pub fn invalid_function_operator(operator: &str, line: u32) -> Self {

@@ -13,7 +13,7 @@ use crate::ir;
 use super::Database;
 use super::routine::{Routine, RoutineKind, RoutineParameter};
 use super::table::{CheckConstraint, ForeignKey, Index, KeyConstraint, Table, TableColumn};
-use super::trigger::{Trigger, TriggerEvents};
+use super::trigger::{Trigger, TriggerEvent, TriggerEvents};
 use super::view::View;
 
 /// Builds one base table from a `CREATE TABLE` statement.
@@ -170,6 +170,7 @@ pub(crate) fn create_table(
     let table = build_table(create, line)?;
     if database.table(&table.qualified_name()).is_some()
         || database.view(&table.qualified_name()).is_some()
+        || database.sequence(&table.qualified_name()).is_some()
     {
         return Err(EngineError::new(
             2714,
@@ -655,7 +656,7 @@ pub(crate) fn create_view(
     line: u32,
 ) -> Result<(), EngineError> {
     let (schema, name) = split_object_name(&create.name, line)?;
-    if database.table(&name).is_some() && !create.or_alter {
+    if !create.or_alter && (database.table(&name).is_some() || database.sequence(&name).is_some()) {
         return Err(EngineError::new(
             2714,
             16,
@@ -732,6 +733,58 @@ pub(crate) fn create_trigger(
     if !target_exists {
         return Err(EngineError::invalid_object(&trigger.table, line));
     }
+    if trigger.timing == ir::TriggerTiming::InsteadOf {
+        // SQL Server allows one INSTEAD OF trigger per event, and forbids
+        // DELETE/UPDATE ones on a table whose FK cascades: the trigger and the
+        // cascade would both try to decide the child rows.
+        if let Some(target) = database.table(&table)
+            && (trigger.delete || trigger.update)
+            && target
+                .foreign_keys
+                .iter()
+                .any(|key| key.on_delete_cascade || key.on_update_cascade)
+        {
+            return Err(EngineError::new(
+                2113,
+                16,
+                1,
+                format!(
+                    "Cannot create INSTEAD OF DELETE or INSTEAD OF UPDATE TRIGGER \
+                     '{name}' on table '{}'. This is because the table has a FOREIGN \
+                     KEY with cascading DELETE or UPDATE.",
+                    trigger.table
+                ),
+                line,
+            ));
+        }
+        let new_key = format!("{}.{}", schema.to_lowercase(), name.to_lowercase());
+        for (event, enabled, label) in [
+            (TriggerEvent::Insert, trigger.insert, "INSERT"),
+            (TriggerEvent::Update, trigger.update, "UPDATE"),
+            (TriggerEvent::Delete, trigger.delete, "DELETE"),
+        ] {
+            if !enabled {
+                continue;
+            }
+            let duplicate = database
+                .instead_of_triggers_for(&trigger.table, event)
+                .into_iter()
+                .any(|existing| existing.qualified_name().to_lowercase() != new_key);
+            if duplicate {
+                return Err(EngineError::new(
+                    2111,
+                    16,
+                    1,
+                    format!(
+                        "Cannot create trigger '{name}' on table '{}' because an \
+                         INSTEAD OF {label} trigger already exists on this object.",
+                        trigger.table
+                    ),
+                    line,
+                ));
+            }
+        }
+    }
     database.insert_trigger(Trigger {
         disabled: false,
         schema,
@@ -765,6 +818,27 @@ pub(crate) fn drop_object(
     line: u32,
 ) -> Result<(), EngineError> {
     for name in &drop.names {
+        if matches!(drop.object, ir::DropObject::Sequence)
+            && let Some(table) = database.tables().find(|table| {
+                table.columns.iter().any(|column| {
+                    column
+                        .default
+                        .as_ref()
+                        .is_some_and(|default| expr_references_sequence(default, name))
+                })
+            })
+        {
+            return Err(EngineError::new(
+                37_29,
+                16,
+                1,
+                format!(
+                    "Cannot drop sequence '{name}' because it is being referenced by object '{}'.",
+                    table.name
+                ),
+                line,
+            ));
+        }
         let removed = match drop.object {
             ir::DropObject::Table => database.remove_table(name),
             ir::DropObject::View => database.remove_view(name),
@@ -811,6 +885,83 @@ fn split_routine_name(
     match schema {
         Some(schema) => split_object_name(&format!("{schema}.{name}"), line),
         None => split_object_name(name, line),
+    }
+}
+
+/// Whether `expr` names the sequence `target`. A default constraint is the
+/// only schema object that may hold `NEXT VALUE FOR`, so this walker only
+/// needs the expression forms a default can contain.
+fn expr_references_sequence(expr: &ir::Expr, target: &str) -> bool {
+    let target = crate::catalog::normalize(target)
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    let matches_name = |name: &str| {
+        crate::catalog::normalize(name)
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| last == target)
+    };
+    match expr {
+        ir::Expr::NextValueFor(name) => matches_name(name),
+        ir::Expr::Unary { expr, .. }
+        | ir::Expr::Cast { expr, .. }
+        | ir::Expr::TryCast { expr, .. }
+        | ir::Expr::Convert { expr, .. }
+        | ir::Expr::Collate { expr, .. }
+        | ir::Expr::XmlValue { expr, .. }
+        | ir::Expr::IsNull { expr, .. } => expr_references_sequence(expr, target.as_str()),
+        ir::Expr::Binary { left, right, .. } => {
+            expr_references_sequence(left, &target) || expr_references_sequence(right, &target)
+        }
+        ir::Expr::Function { args, .. } => args
+            .iter()
+            .any(|arg| expr_references_sequence(arg, &target)),
+        ir::Expr::MethodCall { receiver, args, .. } => {
+            expr_references_sequence(receiver, &target)
+                || args
+                    .iter()
+                    .any(|arg| expr_references_sequence(arg, &target))
+        }
+        ir::Expr::GeographyPoint { lat, lon, srid } => {
+            expr_references_sequence(lat, &target)
+                || expr_references_sequence(lon, &target)
+                || expr_references_sequence(srid, &target)
+        }
+        ir::Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_references_sequence(expr, &target)
+                || expr_references_sequence(low, &target)
+                || expr_references_sequence(high, &target)
+        }
+        ir::Expr::InList { expr, list, .. } => {
+            expr_references_sequence(expr, &target)
+                || list
+                    .iter()
+                    .any(|item| expr_references_sequence(item, &target))
+        }
+        ir::Expr::Like { expr, pattern, .. } => {
+            expr_references_sequence(expr, &target) || expr_references_sequence(pattern, &target)
+        }
+        ir::Expr::Case {
+            operand,
+            conditions,
+            else_result,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|op| expr_references_sequence(op, &target))
+                || conditions.iter().any(|(when, then)| {
+                    expr_references_sequence(when, &target)
+                        || expr_references_sequence(then, &target)
+                })
+                || else_result
+                    .as_deref()
+                    .is_some_and(|el| expr_references_sequence(el, &target))
+        }
+        _ => false,
     }
 }
 
@@ -907,7 +1058,11 @@ pub(crate) fn create_sequence(
 ) -> Result<(), EngineError> {
     let (schema, name) = split_object_name(&create.name, line)?;
     let qualified = format!("{schema}.{name}");
-    if database.sequence(&qualified).is_some() {
+    if database.sequence(&qualified).is_some()
+        || database.table(&qualified).is_some()
+        || database.view(&qualified).is_some()
+        || database.routine(&qualified).is_some()
+    {
         return Err(EngineError::object_already_exists(&name, line));
     }
     let data_type = create.data_type.unwrap_or(noelle_types::SqlType::BigInt);
@@ -1077,7 +1232,6 @@ pub(crate) fn alter_sequence(
     }
     let is_cycling = alter.cycle.unwrap_or(existing.is_cycling);
     let is_cached = alter.cache.unwrap_or(existing.is_cached);
-    let (mut current_value, mut has_started, mut is_exhausted) = existing.runtime_state();
     if let Some(restart) = alter.restart {
         let restart_value = restart.unwrap_or(existing.start_value);
         if restart_value < min_value || restart_value > max_value {
@@ -1092,23 +1246,17 @@ pub(crate) fn alter_sequence(
                 line,
             ));
         }
-        current_value = restart_value;
-        has_started = false;
-        is_exhausted = false;
+        existing.restart_runtime(restart_value);
     }
-    database.insert_sequence(super::Sequence::with_runtime(
-        existing.schema,
-        existing.name,
-        existing.data_type,
+    // The new definition shares the runtime Arc with the old one: a rollback
+    // restores the metadata but cannot rewind values already handed out.
+    database.insert_sequence(existing.with_metadata(
         existing.start_value,
         increment,
         min_value,
         max_value,
         is_cycling,
         is_cached,
-        current_value,
-        has_started,
-        is_exhausted,
     ));
     Ok(())
 }

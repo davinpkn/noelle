@@ -422,66 +422,54 @@ pub(crate) fn format_value(
             culture_ref,
         ))),
         SqlValue::Time(time) => Ok(SqlValue::String(format_time(*time, &pattern, culture_ref))),
-        SqlValue::TinyInt(n) => Ok(format_numeric(
+        SqlValue::TinyInt(n) => format_numeric(
             NumericInput::Int {
                 val: i128::from(*n),
                 hex_bits: u64::from(*n),
             },
             &pattern,
             culture_ref,
-        )),
-        SqlValue::SmallInt(n) => Ok(format_numeric(
+        ),
+        SqlValue::SmallInt(n) => format_numeric(
             NumericInput::Int {
                 val: i128::from(*n),
                 hex_bits: u64::from(*n as u16),
             },
             &pattern,
             culture_ref,
-        )),
-        SqlValue::Int(n) => Ok(format_numeric(
+        ),
+        SqlValue::Int(n) => format_numeric(
             NumericInput::Int {
                 val: i128::from(*n),
                 hex_bits: u64::from(*n as u32),
             },
             &pattern,
             culture_ref,
-        )),
-        SqlValue::BigInt(n) => Ok(format_numeric(
+        ),
+        SqlValue::BigInt(n) => format_numeric(
             NumericInput::Int {
                 val: i128::from(*n),
                 hex_bits: *n as u64,
             },
             &pattern,
             culture_ref,
-        )),
-        SqlValue::Bit(b) => Ok(format_numeric(
+        ),
+        SqlValue::Bit(b) => format_numeric(
             NumericInput::Int {
                 val: i128::from(u8::from(*b)),
                 hex_bits: u64::from(u8::from(*b)),
             },
             &pattern,
             culture_ref,
-        )),
-        SqlValue::Decimal(d) => Ok(format_numeric(
-            NumericInput::Decimal(*d),
-            &pattern,
-            culture_ref,
-        )),
-        SqlValue::Money(m) => Ok(format_numeric(
-            NumericInput::Decimal(m.to_decimal()),
-            &pattern,
-            culture_ref,
-        )),
-        SqlValue::Real(f) => Ok(format_numeric(
-            NumericInput::Float(f64::from(*f)),
-            &pattern,
-            culture_ref,
-        )),
-        SqlValue::Float(f) => Ok(format_numeric(
-            NumericInput::Float(*f),
-            &pattern,
-            culture_ref,
-        )),
+        ),
+        SqlValue::Decimal(d) => format_numeric(NumericInput::Decimal(*d), &pattern, culture_ref),
+        SqlValue::Money(m) => {
+            format_numeric(NumericInput::Decimal(m.to_decimal()), &pattern, culture_ref)
+        }
+        SqlValue::Real(f) => {
+            format_numeric(NumericInput::Float(f64::from(*f)), &pattern, culture_ref)
+        }
+        SqlValue::Float(f) => format_numeric(NumericInput::Float(*f), &pattern, culture_ref),
         _ => Err(EngineError::new(
             8116,
             16,
@@ -773,19 +761,23 @@ fn parse_standard_numeric(pattern: &str) -> Option<(char, Option<u32>)> {
     None
 }
 
-fn format_numeric(input: NumericInput, pattern: &str, culture: &Culture) -> SqlValue {
+fn format_numeric(
+    input: NumericInput,
+    pattern: &str,
+    culture: &Culture,
+) -> Result<SqlValue, EngineError> {
     if pattern.is_empty() {
-        return match input.to_decimal() {
+        return Ok(match input.to_decimal() {
             Some(d) => SqlValue::String(format_general(d, culture)),
             None => SqlValue::String(format_non_finite(input)),
-        };
+        });
     }
 
     if let Some((spec, prec)) = parse_standard_numeric(pattern) {
         match spec {
             'D' | 'd' => {
                 let NumericInput::Int { val, .. } = input else {
-                    return SqlValue::Null;
+                    return Ok(SqlValue::Null);
                 };
                 let width = usize::try_from(prec.unwrap_or(1)).unwrap_or(1);
                 let negative = val < 0;
@@ -795,15 +787,15 @@ fn format_numeric(input: NumericInput, pattern: &str, culture: &Culture) -> SqlV
                 } else {
                     digits
                 };
-                return SqlValue::String(if negative {
+                return Ok(SqlValue::String(if negative {
                     format!("-{padded}")
                 } else {
                     padded
-                });
+                }));
             }
             'X' | 'x' => {
                 let NumericInput::Int { hex_bits, .. } = input else {
-                    return SqlValue::Null;
+                    return Ok(SqlValue::Null);
                 };
                 let width = usize::try_from(prec.unwrap_or(1)).unwrap_or(1);
                 let raw = if spec == 'X' {
@@ -816,67 +808,118 @@ fn format_numeric(input: NumericInput, pattern: &str, culture: &Culture) -> SqlV
                 } else {
                     raw
                 };
-                return SqlValue::String(padded);
+                return Ok(SqlValue::String(padded));
             }
             'N' | 'n' => {
                 let Some(d) = input.to_decimal() else {
-                    return SqlValue::String(format_non_finite(input));
+                    return Ok(SqlValue::String(format_non_finite(input)));
                 };
                 let dp = prec.unwrap_or(2).min(28);
-                return SqlValue::String(format_fixed(d, dp, true, culture));
+                return Ok(SqlValue::String(format_fixed(d, dp, true, culture)));
             }
             'F' | 'f' => {
                 let Some(d) = input.to_decimal() else {
-                    return SqlValue::String(format_non_finite(input));
+                    return Ok(SqlValue::String(format_non_finite(input)));
                 };
                 let dp = prec.unwrap_or(2).min(28);
-                return SqlValue::String(format_fixed(d, dp, false, culture));
+                return Ok(SqlValue::String(format_fixed(d, dp, false, culture)));
             }
             'C' | 'c' => {
                 let Some(d) = input.to_decimal() else {
-                    return SqlValue::String(format_non_finite(input));
+                    return Ok(SqlValue::String(format_non_finite(input)));
                 };
                 let dp = prec.unwrap_or(culture.currency_decimals).min(28);
-                return SqlValue::String(format_currency(d, dp, culture));
+                return Ok(SqlValue::String(format_currency(d, dp, culture)));
             }
             'P' | 'p' => {
                 let Some(d) = input.to_decimal() else {
-                    return SqlValue::String(format_non_finite(input));
+                    return Ok(SqlValue::String(format_non_finite(input)));
                 };
                 let dp = prec.unwrap_or(2).min(28);
-                let scaled = d * Decimal::from(100);
+                let Some(scaled) = d.checked_mul(Decimal::from(100)) else {
+                    return Err(numeric_overflow());
+                };
                 let body = format_fixed(scaled, dp, true, culture);
-                return SqlValue::String(format!("{body}%"));
+                return Ok(SqlValue::String(format!("{body}%")));
             }
             'G' | 'g' => {
                 let Some(d) = input.to_decimal() else {
-                    return SqlValue::String(format_non_finite(input));
+                    return Ok(SqlValue::String(format_non_finite(input)));
                 };
-                return SqlValue::String(format_general(d, culture));
+                return Ok(SqlValue::String(format_general(d, culture)));
             }
             'E' | 'e' => {
                 let Some(d) = input.to_decimal() else {
-                    return SqlValue::String(format_non_finite(input));
+                    return Ok(SqlValue::String(format_non_finite(input)));
                 };
                 let dp = usize::try_from(prec.unwrap_or(6).min(15)).unwrap_or(6);
                 let f = d.to_string().parse::<f64>().unwrap_or(0.0);
-                return SqlValue::String(format_scientific(f, dp, spec == 'E', culture));
+                return Ok(SqlValue::String(format_scientific(
+                    f,
+                    dp,
+                    spec == 'E',
+                    culture,
+                )));
             }
             _ => {}
         }
     }
 
     let Some(d) = input.to_decimal() else {
-        return SqlValue::String(format_non_finite(input));
+        return Ok(SqlValue::String(format_non_finite(input)));
     };
-    SqlValue::String(format_custom_numeric(d, pattern, culture))
+    // A custom pattern may scale with '%' or the per-mille sign. Pre-check it
+    // so a value near Decimal::MAX fails with SQL Server's arithmetic overflow
+    // instead of panicking the worker thread.
+    let mut factor = Decimal::ONE;
+    for section in split_sections(pattern) {
+        for token in tokenize_numeric_section(&section) {
+            match token {
+                NumToken::Percent => factor = factor.saturating_mul(Decimal::from(100)),
+                NumToken::PerMille => factor = factor.saturating_mul(Decimal::from(1000)),
+                _ => {}
+            }
+        }
+    }
+    if d.abs().checked_mul(factor).is_none() {
+        return Err(numeric_overflow());
+    }
+    Ok(SqlValue::String(format_custom_numeric(d, pattern, culture)))
+}
+
+/// SQL Server's 8115, raised when `FORMAT`'s percent scaling leaves the
+/// decimal range instead of panicking.
+fn numeric_overflow() -> EngineError {
+    EngineError::new(
+        8115,
+        16,
+        1,
+        "Arithmetic overflow error converting expression to data type numeric.",
+        1,
+    )
 }
 
 fn format_non_finite(input: NumericInput) -> String {
     match input {
         NumericInput::Float(f) if f.is_nan() => "NaN".to_owned(),
-        NumericInput::Float(f) if f.is_sign_negative() => "-Infinity".to_owned(),
-        NumericInput::Float(_) => "Infinity".to_owned(),
+        NumericInput::Float(f) if f == f64::NEG_INFINITY => "-Infinity".to_owned(),
+        NumericInput::Float(f) if f == f64::INFINITY => "Infinity".to_owned(),
+        // Finite, but outside rust_decimal's range: SQL Server still formats
+        // it. Use .NET's exponent spelling (explicit sign, three digits).
+        NumericInput::Float(f) => {
+            let raw = format!("{f:E}");
+            match raw.split_once('E') {
+                Some((mantissa, exponent)) => {
+                    let (sign, digits) = match exponent.strip_prefix('-') {
+                        Some(digits) => ('-', digits),
+                        None => ('+', exponent),
+                    };
+                    let digits = format!("{digits:0>3}");
+                    format!("{mantissa}E{sign}{digits}")
+                }
+                None => raw,
+            }
+        }
         _ => String::new(),
     }
 }

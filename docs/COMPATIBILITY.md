@@ -215,8 +215,10 @@ and the TDS version stay `16.0.1000.6`.
 7. Window functions support `PARTITION BY`, `ORDER BY`, and explicit `ROWS`/`RANGE`
    frames (`BETWEEN … AND …` and single-bound shorthand, including peer groups
    in `RANGE`); without an explicit frame, an `ORDER BY` defaults to
-   `RANGE UNBOUNDED PRECEDING`. A window inside an `APPLY` resolves its
-   correlated columns against the apply source.
+   `RANGE UNBOUNDED PRECEDING`. `RANGE` accepts only `UNBOUNDED` and
+   `CURRENT ROW`; numeric `RANGE` offsets report Msg 4194, as SQL Server does.
+   A window inside an `APPLY` resolves its correlated columns against the
+   apply source.
 8. The server clock (`GETDATE`, `SYSDATETIME`) is **UTC**, matching the
    wall-clock `datetime` values a JavaScript client sends. A real SQL Server
    returns its host's local time.
@@ -248,3 +250,41 @@ and the TDS version stay `16.0.1000.6`.
 18. A column-level `COLLATE` is accepted and ignored; comparisons use the
     database collation. `COLLATE DATABASE_DEFAULT` is exact because that is
     the engine's collation.
+19. An enabled-but-untrusted `CHECK` is evaluated on every updated row, not
+    only when a column it references changes. A table holding a row that
+    violates a disabled-then-re-enabled check can therefore reject an update
+    SQL Server accepts.
+20. `MERGE` on a target with an `INSTEAD OF` trigger reports 51000; a
+    `USING` source with its own `JOIN`, and an unparenthesised `CASE` in
+    `SET`/`WHEN`, are parse gaps. `OUTPUT … INTO` a real table reports
+    51000; a table variable is supported.
+21. `SNAPSHOT` / `READ_COMMITTED_SNAPSHOT` coverage is deliberate but
+    incomplete: an autocommit `UPDATE`/`DELETE` that waits for a lock
+    restarts against current data instead of keeping a statement-start view
+    (an explicit transaction does keep one), a row inserted after the snapshot
+    can raise a false 3960, and a transaction mixing DDL with row changes can
+    leave the committed schema stale until a later DDL-only commit.
+    `ALTER DATABASE … SET ALLOW_SNAPSHOT_ISOLATION` toggles immediately
+    instead of waiting for open transactions, and a keyless table is
+    versioned as a whole.
+22. Several defaults that use the same sequence in one row receive
+    consecutive values instead of SQL Server's one value per row. Sequence
+    values are non-transactional: a rollback does not rewind them.
+23. A scalar UDF may not declare or use a table variable (Msg 443) even
+    though SQL Server allows it. Its body is validated on first execution,
+    not at `CREATE FUNCTION`.
+24. `FORMAT` resolves a few cultures to a related one (`de-CH`→`de-DE`,
+    `pt-PT`→`pt-BR`, `fr-CA`→`fr-FR`, `es-MX`→`es-ES`), leaves `/`
+    and `:` unlocalised in custom date patterns, prints en-US negative
+    currency as `-$1.00` rather than `($1.00)`, over-pads a `0#` pattern by
+    one digit, returns `NULL` for `D`/`X` on a non-integral value, and
+    renders finite floats outside rust_decimal's range in exponent form.
+25. A window frame on `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`,
+    `LEAD` or `LAG` is accepted and ignored, and a `ROWS`/`RANGE` frame
+    without `ORDER BY` is accepted; SQL Server rejects both.
+26. An `ON UPDATE`/`ON DELETE` cascade stops silently at depth 16, and a
+    self-referencing foreign key updated in one statement can report 547 where
+    SQL Server succeeds.
+27. A `CASE` expression in a `CHECK` or default is stored verbatim and
+    validated on first use, not at DDL time; a check whose expression names a
+    missing column fails with 207 when a row is written.

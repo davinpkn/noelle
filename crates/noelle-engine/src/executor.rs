@@ -1012,7 +1012,7 @@ impl Engine {
         name: &str,
     ) -> Result<(), EngineError> {
         if session.transaction_doomed {
-            return Err(EngineError::transaction_uncommittable(1));
+            return Err(EngineError::transaction_uncommittable_savepoint(1));
         }
         let Some(index) = session
             .savepoints
@@ -1126,6 +1126,15 @@ impl Engine {
         let mut outcome = BatchOutcome::default();
         if let Err(error) = self.execute_source(session, source, &mut outcome) {
             outcome.error = Some(error);
+        }
+        // An uncommittable transaction never survives the outermost batch:
+        // SQL Server rolls it back when the batch finishes, so its locks and
+        // its -1 state cannot leak into the next request.
+        if session.procedure_scopes.is_empty() && session.transaction_doomed {
+            let _ = self.rollback_transaction(session);
+            if outcome.error.is_none() {
+                outcome.error = Some(EngineError::transaction_rolled_back_at_batch_end(1));
+            }
         }
         // A table variable never outlives the batch that declared it.
         session.table_variables.clear();
@@ -1347,6 +1356,15 @@ impl Engine {
         crate::activity::count_statement(session.id);
         if crate::activity::is_cancelled(session.id) {
             return Err(EngineError::cancelled());
+        }
+        // A doomed transaction has already failed and may only be read until
+        // the client rolls it back. Reject it before the statement runs so no
+        // row is written that a later rollback would silently discard.
+        if session.transaction_count > 0
+            && session.transaction_doomed
+            && statement_writes_log(statement)
+        {
+            return Err(EngineError::transaction_uncommittable(1));
         }
         match statement {
             Statement::Select(query) => {
@@ -4035,6 +4053,25 @@ impl Engine {
             return Ok(());
         }
 
+        // The three actions would each need their own INSTEAD OF dispatch and
+        // a shared inserted/deleted view; until that exists, refuse the target
+        // instead of running the base DML behind the trigger's back.
+        for event in [
+            TriggerEvent::Insert,
+            TriggerEvent::Update,
+            TriggerEvent::Delete,
+        ] {
+            if !self
+                .instead_of_triggers(session, &merge.target, event)
+                .is_empty()
+            {
+                return Err(EngineError::unsupported(
+                    "MERGE on a target with an INSTEAD OF trigger",
+                    1,
+                ));
+            }
+        }
+
         let insert_triggers = self.after_triggers(session, &merge.target, TriggerEvent::Insert);
         let update_triggers = self.after_triggers(session, &merge.target, TriggerEvent::Update);
         let delete_triggers = self.after_triggers(session, &merge.target, TriggerEvent::Delete);
@@ -4495,6 +4532,21 @@ impl Engine {
                             self.column_value(session, table, col_idx, raw_val, "UPDATE")?;
                         updated_columns.insert(normalize(&assignment.target));
                     }
+                    // A MERGE UPDATE rekeys its target exactly like a plain
+                    // UPDATE, so a NO ACTION child must block it before any
+                    // row is written.
+                    if let Some((constraint, child_table, child_column)) =
+                        self.blocking_reference_for_update(table, old_row, &new_row, resolver)?
+                    {
+                        return Err(EngineError::reference_constraint(
+                            "MERGE",
+                            &constraint,
+                            &session.database,
+                            &child_table,
+                            &child_column,
+                            1,
+                        ));
+                    }
                     updated_before.push(old_row.clone());
                     updated_after.push(new_row.clone());
                     output_entries.push(MergeOutputEntry {
@@ -4832,39 +4884,14 @@ impl Engine {
             return Ok(());
         }
 
-        let database_name = Self::database_name(session);
-        let inserted = self.with_write(session, |catalog, _session| {
-            let database = catalog
-                .database_mut(&database_name)
-                .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
-            let table = database
-                .table_mut(target)
-                .ok_or_else(|| EngineError::invalid_object(target, 1))?;
-            let indices: Vec<usize> = if target_columns.is_empty() {
-                (0..table.columns.len()).collect()
-            } else {
-                target_columns
-                    .iter()
-                    .map(|c| table.column_index(c).ok_or_else(|| invalid_column(c)))
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            if indices.len() != output.columns.len() {
-                return Err(EngineError::column_count(1));
-            }
-            let mut added = Vec::with_capacity(output.rows.len());
-            for out_row in output.rows {
-                let mut row = vec![SqlValue::Null; table.columns.len()];
-                for (val, &col_idx) in out_row.into_iter().zip(&indices) {
-                    row[col_idx] = relational::coerce(val, table.columns[col_idx].data_type)?;
-                }
-                table.push_row(row.clone());
-                added.push(row);
-            }
-            Ok(added)
-        })?;
-        session.touch_table(target);
-        self.record_insert_undo(session, target, &inserted);
-        Ok(())
+        // A real table would need the whole INSERT constraint path and the
+        // same statement transaction as the MERGE; until that exists, refuse
+        // it instead of appending unvalidated rows after the target changed.
+        let _ = target_columns;
+        Err(EngineError::unsupported(
+            "MERGE … OUTPUT INTO a table (use a table variable)",
+            1,
+        ))
     }
 
     /// `DELETE [alias] FROM <sources>`: the source relation decides which
@@ -5161,14 +5188,18 @@ impl Engine {
         self.with_write(session, |catalog, session| {
             // A schema change holds the table exclusively until its
             // transaction ends, as SQL Server's schema-modification lock does.
-            let prev_checks = if let Some(table) = catalog
+            let prev_checks: std::collections::BTreeSet<String> = if let Some(table) = catalog
                 .database(&database_name)
                 .and_then(|database| database.table(&alter.table))
             {
                 self.lock_schema(session, table)?;
-                table.checks.len()
+                table
+                    .checks
+                    .iter()
+                    .map(|check| check.name.clone())
+                    .collect()
             } else {
-                0
+                std::collections::BTreeSet::new()
             };
             if alter.with_check {
                 let mut preview_db = catalog
@@ -5176,16 +5207,21 @@ impl Engine {
                     .cloned()
                     .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
                 ddl::alter_table(&mut preview_db, alter, 1)?;
-                if let Some(updated_table) = preview_db.table(&alter.table)
-                    && updated_table.checks.len() > prev_checks
-                {
-                    let new_checks = &updated_table.checks[prev_checks..];
+                if let Some(updated_table) = preview_db.table(&alter.table) {
+                    // Diff by name, not by length: one ALTER may add a CHECK
+                    // and drop another, leaving the count unchanged.
+                    let new_checks: Vec<crate::catalog::CheckConstraint> = updated_table
+                        .checks
+                        .iter()
+                        .filter(|check| !prev_checks.contains(&check.name))
+                        .cloned()
+                        .collect();
                     for row in &updated_table.rows {
                         self.check_check_slice(
                             session,
                             &preview_db,
                             updated_table,
-                            new_checks,
+                            &new_checks,
                             row,
                             "ALTER TABLE",
                         )?;
@@ -6397,47 +6433,197 @@ impl Engine {
             .database(&session.database)
             .ok_or_else(|| EngineError::unknown_database(&session.database, 1))?;
         let limit = self.row_limit(session, update.limit.as_ref())?;
-        let (assignments, _) = split_update_assignments(table, update)?;
-        let mut deleted = Vec::new();
-        let mut inserted = Vec::new();
-        for old_row in &table.rows {
+        if update.from.is_empty() {
+            let (assignments, _) = split_update_assignments(table, update)?;
+            let mut deleted = Vec::new();
+            let mut inserted = Vec::new();
+            for old_row in &table.rows {
+                if crate::activity::is_cancelled(session.id) {
+                    return Err(EngineError::cancelled());
+                }
+                let old_scope = RowScope {
+                    columns: &table.columns,
+                    values: old_row,
+                    qualifier: &table.name,
+                    database,
+                    inserted: None,
+                    deleted: None,
+                };
+                let matches = match &update.selection {
+                    Some(predicate) => self
+                        .eval_scoped(session, predicate, Some(&old_scope))?
+                        .as_sql_bool()
+                        .unwrap_or(false),
+                    None => true,
+                };
+                if !matches || limit.is_some_and(|limit| inserted.len() >= limit) {
+                    continue;
+                }
+                let mut new_row = old_row.clone();
+                for (index, expr) in &assignments {
+                    let value = if is_default_keyword(expr) {
+                        match &table.columns[*index].default {
+                            Some(default) => {
+                                relational::eval_row(session, database, default, &[], &[], "")?
+                            }
+                            None => SqlValue::Null,
+                        }
+                    } else {
+                        self.eval_scoped(session, expr, Some(&old_scope))?
+                    };
+                    new_row[*index] = self.coerce(value, table.columns[*index].data_type)?;
+                }
+                deleted.push(old_row.clone());
+                inserted.push(new_row);
+            }
+            return Ok((deleted, inserted));
+        }
+
+        // `UPDATE target SET … FROM target JOIN …`: the joined rows decide
+        // which target rows change, and assignments may read any source. The
+        // simple path above would lose the join and put the target's own old
+        // value into `inserted`.
+        let mut from = update.from.clone();
+        let target_present = from.iter().any(|item| {
+            if let TableFactor::Table { name, alias, .. } = &item.relation {
+                normalize(name) == normalize(&update.table)
+                    || alias
+                        .as_deref()
+                        .is_some_and(|alias| normalize(alias) == normalize(&update.table))
+            } else {
+                false
+            }
+        });
+        if !target_present {
+            from.insert(
+                0,
+                ir::TableWithJoins {
+                    relation: TableFactor::Table {
+                        name: update.table.clone(),
+                        alias: None,
+                        hints: Vec::new(),
+                    },
+                    joins: Vec::new(),
+                },
+            );
+        }
+        let mut target: Option<(String, String)> = None;
+        for item in &from {
+            if let TableFactor::Table { name, alias, .. } = &item.relation {
+                let qualifier = alias.as_deref().unwrap_or(name.as_str());
+                let names_target = normalize(name) == normalize(&update.table)
+                    || alias
+                        .as_deref()
+                        .is_some_and(|alias| normalize(alias) == normalize(&update.table));
+                if names_target {
+                    target = Some((resolve_name(name).to_owned(), qualifier.to_owned()));
+                }
+            }
+        }
+        let Some((target_table, qualifier)) = target else {
+            return Err(EngineError::unsupported(
+                "UPDATE … FROM whose target is not one of the joined sources",
+                1,
+            ));
+        };
+        if normalize(&target_table) != normalize(&table.name) {
+            return Err(EngineError::unsupported(
+                "UPDATE … FROM that targets a joined table",
+                1,
+            ));
+        }
+        let key_columns: Vec<String> = table
+            .primary_key
+            .as_ref()
+            .map(|key| key.columns.clone())
+            .unwrap_or_else(|| {
+                table
+                    .columns
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect()
+            });
+        let key_indices = key_columns
+            .iter()
+            .map(|column| {
+                table
+                    .column_index(column)
+                    .ok_or_else(|| invalid_column(column))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let relation =
+            relational::execute_from_tables_with_ctes(session, database, &from, &update.with)?;
+        let mut matched = 0_usize;
+        let mut replacements: Vec<Option<Vec<SqlValue>>> = vec![None; table.rows.len()];
+        for row in 0..relation.rows.len() {
             if crate::activity::is_cancelled(session.id) {
                 return Err(EngineError::cancelled());
             }
-            let old_scope = RowScope {
-                columns: &table.columns,
-                values: old_row,
-                qualifier: &table.name,
-                database,
-                inserted: None,
-                deleted: None,
-            };
             let matches = match &update.selection {
-                Some(predicate) => self
-                    .eval_scoped(session, predicate, Some(&old_scope))?
-                    .as_sql_bool()
-                    .unwrap_or(false),
+                Some(predicate) => {
+                    relational::eval_relation_row(session, database, predicate, &relation, row)?
+                        .as_sql_bool()
+                        == Some(true)
+                }
                 None => true,
             };
-            if !matches || limit.is_some_and(|limit| inserted.len() >= limit) {
+            if !matches || limit.is_some_and(|limit| matched >= limit) {
                 continue;
             }
-            let mut new_row = old_row.clone();
-            for (index, expr) in &assignments {
-                let value = if is_default_keyword(expr) {
-                    match &table.columns[*index].default {
+            matched += 1;
+            let mut key = Vec::with_capacity(key_indices.len());
+            for column in &key_columns {
+                key.push(relational::eval_relation_row(
+                    session,
+                    database,
+                    &Expr::CompoundIdentifier(vec![qualifier.clone(), column.clone()]),
+                    &relation,
+                    row,
+                )?);
+            }
+            let Some(index) = table.rows.iter().position(|candidate| {
+                key_indices
+                    .iter()
+                    .zip(&key)
+                    .all(|(position, value)| values_equal(&candidate[*position], value))
+            }) else {
+                continue;
+            };
+            let mut new_row = replacements[index]
+                .clone()
+                .unwrap_or_else(|| table.rows[index].clone());
+            for assignment in &update.assignments {
+                let column = resolve_name(&assignment.target).to_owned();
+                let Some(position) = table.column_index(&column) else {
+                    return Err(invalid_column(&column));
+                };
+                let value = if is_default_keyword(&assignment.value) {
+                    match &table.columns[position].default {
                         Some(default) => {
                             relational::eval_row(session, database, default, &[], &[], "")?
                         }
                         None => SqlValue::Null,
                     }
                 } else {
-                    self.eval_scoped(session, expr, Some(&old_scope))?
+                    relational::eval_relation_row(
+                        session,
+                        database,
+                        &assignment.value,
+                        &relation,
+                        row,
+                    )?
                 };
-                new_row[*index] = self.coerce(value, table.columns[*index].data_type)?;
+                new_row[position] = self.coerce(value, table.columns[position].data_type)?;
             }
-            deleted.push(old_row.clone());
-            inserted.push(new_row);
+            replacements[index] = Some(new_row);
+        }
+        let mut deleted = Vec::new();
+        let mut inserted = Vec::new();
+        for (index, replacement) in replacements.into_iter().enumerate() {
+            if let Some(new_row) = replacement {
+                deleted.push(table.rows[index].clone());
+                inserted.push(new_row);
+            }
         }
         Ok((deleted, inserted))
     }
@@ -6455,27 +6641,109 @@ impl Engine {
             .database(&session.database)
             .ok_or_else(|| EngineError::unknown_database(&session.database, 1))?;
         let limit = self.row_limit(session, delete.limit.as_ref())?;
-        let mut deleted = Vec::new();
-        for row in &table.rows {
+        if delete.from.is_empty() {
+            let mut deleted = Vec::new();
+            for row in &table.rows {
+                if crate::activity::is_cancelled(session.id) {
+                    return Err(EngineError::cancelled());
+                }
+                let scope = RowScope {
+                    columns: &table.columns,
+                    values: row,
+                    qualifier: &table.name,
+                    database,
+                    inserted: None,
+                    deleted: None,
+                };
+                let matches = match &delete.selection {
+                    Some(predicate) => self
+                        .eval_scoped(session, predicate, Some(&scope))?
+                        .as_sql_bool()
+                        .unwrap_or(false),
+                    None => true,
+                };
+                if matches && !limit.is_some_and(|limit| deleted.len() >= limit) {
+                    deleted.push(row.clone());
+                }
+            }
+            return Ok(deleted);
+        }
+
+        // `DELETE alias FROM target alias JOIN …`: the join decides which
+        // target rows the trigger's `deleted` table contains.
+        let relation = relational::execute_from_tables_with_ctes(
+            session,
+            database,
+            &delete.from,
+            &delete.with,
+        )?;
+        let key_columns: Vec<String> = table
+            .primary_key
+            .as_ref()
+            .map(|key| key.columns.clone())
+            .unwrap_or_else(|| {
+                table
+                    .columns
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect()
+            });
+        let key_indices = key_columns
+            .iter()
+            .map(|column| {
+                table
+                    .column_index(column)
+                    .ok_or_else(|| invalid_column(column))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let qualifier = delete.qualifier.as_deref().unwrap_or(&table.name);
+        let mut keys: Vec<Vec<SqlValue>> = Vec::new();
+        for row in 0..relation.rows.len() {
             if crate::activity::is_cancelled(session.id) {
                 return Err(EngineError::cancelled());
             }
-            let scope = RowScope {
-                columns: &table.columns,
-                values: row,
-                qualifier: &table.name,
-                database,
-                inserted: None,
-                deleted: None,
-            };
             let matches = match &delete.selection {
-                Some(predicate) => self
-                    .eval_scoped(session, predicate, Some(&scope))?
-                    .as_sql_bool()
-                    .unwrap_or(false),
+                Some(predicate) => {
+                    relational::eval_relation_row(session, database, predicate, &relation, row)?
+                        .as_sql_bool()
+                        == Some(true)
+                }
                 None => true,
             };
-            if matches && !limit.is_some_and(|limit| deleted.len() >= limit) {
+            if !matches {
+                continue;
+            }
+            let mut key = Vec::with_capacity(key_indices.len());
+            for column in &key_columns {
+                key.push(relational::eval_relation_row(
+                    session,
+                    database,
+                    &Expr::CompoundIdentifier(vec![qualifier.to_owned(), column.clone()]),
+                    &relation,
+                    row,
+                )?);
+            }
+            if !keys.iter().any(|current| {
+                current
+                    .iter()
+                    .zip(&key)
+                    .all(|(left, right)| values_equal(left, right))
+            }) {
+                keys.push(key);
+            }
+        }
+        let mut deleted = Vec::new();
+        for row in &table.rows {
+            if limit.is_some_and(|limit| deleted.len() >= limit) {
+                break;
+            }
+            let matches = keys.iter().any(|key| {
+                key_indices
+                    .iter()
+                    .zip(key)
+                    .all(|(index, value)| values_equal(&row[*index], value))
+            });
+            if matches {
                 deleted.push(row.clone());
             }
         }
@@ -6773,14 +7041,18 @@ impl Engine {
                 let srid = self.eval_scoped(session, srid, scope)?;
                 relational::geography_point(lat, lon, srid)
             }
-            Expr::NextValueFor(name) => self
-                .with_metadata_database(session, scope, |database| {
+            Expr::NextValueFor(name) => {
+                if session.function_depth > 0 {
+                    return Err(EngineError::invalid_function_operator("NEXT VALUE FOR", 1));
+                }
+                self.with_metadata_database(session, scope, |database| {
                     let sequence = database
                         .sequence(name)
                         .ok_or_else(|| EngineError::invalid_object(name, 1))?;
                     sequence.next_value(1)
                 })
-                .unwrap_or_else(|| Err(EngineError::unknown_database(&session.database, 1))),
+                .unwrap_or_else(|| Err(EngineError::unknown_database(&session.database, 1)))
+            }
             Expr::MethodCall {
                 receiver,
                 name,
@@ -6882,7 +7154,12 @@ impl Engine {
                 Ok(SqlValue::Bit(value.is_null()))
             }
             "GETDATE" | "SYSDATETIME" => Ok(SqlValue::DateTime(session.now)),
-            "NEWID" => Ok(SqlValue::Guid(Uuid::new_v4())),
+            "NEWID" => {
+                if session.function_depth > 0 {
+                    return Err(EngineError::invalid_function_operator("NEWID", 1));
+                }
+                Ok(SqlValue::Guid(Uuid::new_v4()))
+            }
             "DB_NAME" => Ok(SqlValue::String(session.database.clone())),
             "DB_ID" => {
                 let name = match args.first() {
@@ -7756,6 +8033,55 @@ fn table_variable_key(name: &str) -> String {
         name
     } else {
         format!("@{name}")
+    }
+}
+
+/// Whether a statement writes to the transaction log, and therefore must be
+/// rejected once the transaction is doomed. Reads, session state and control
+/// flow stay allowed; table variables live in the session and do not
+/// participate in the transaction, so DML on them is the one mutation that
+/// remains legal.
+fn statement_writes_log(statement: &Statement) -> bool {
+    match statement {
+        Statement::Select(query) => query.select().is_some_and(|select| select.into.is_some()),
+        Statement::SelectAssign(_)
+        | Statement::Declare { .. }
+        | Statement::DeclareTable(_)
+        | Statement::DeclareCursor { .. }
+        | Statement::OpenCursor { .. }
+        | Statement::CloseCursor { .. }
+        | Statement::DeallocateCursor { .. }
+        | Statement::Fetch { .. }
+        | Statement::Exec(_)
+        | Statement::ExecDynamic { .. }
+        | Statement::SetOption { .. }
+        | Statement::SetVariable { .. }
+        | Statement::Use(_)
+        | Statement::If { .. }
+        | Statement::While { .. }
+        | Statement::Block(_)
+        | Statement::TryCatch { .. }
+        | Statement::Break
+        | Statement::Continue
+        | Statement::WaitFor { .. }
+        | Statement::Return(_)
+        | Statement::Print(_)
+        | Statement::Raiserror { .. }
+        | Statement::Throw(_)
+        | Statement::BeginTransaction
+        | Statement::CommitTransaction
+        | Statement::RollbackTransaction
+        | Statement::RollbackSavepoint(_)
+        | Statement::SaveTransaction(_)
+        | Statement::Kill(_)
+        | Statement::SetTruncationWarnings(_)
+        | Statement::NoOp
+        | Statement::BatchSeparator => false,
+        Statement::Insert(insert) => !is_table_variable(&insert.table),
+        Statement::Update(update) => !is_table_variable(&update.table),
+        Statement::Delete(delete) => !is_table_variable(&delete.table),
+        Statement::Merge(merge) => !is_table_variable(&merge.target),
+        _ => true,
     }
 }
 

@@ -177,6 +177,7 @@ impl Touched {
             && self.views.is_empty()
             && self.routines.is_empty()
             && self.triggers.is_empty()
+            && self.sequences.is_empty()
     }
 }
 
@@ -345,6 +346,19 @@ impl Database {
                 }
                 None => {
                     self.triggers.remove(key);
+                }
+            }
+        }
+        // A sequence created or altered in this transaction must be visible
+        // to its own snapshot reads; the runtime counter is shared through the
+        // Arc, so cloning the entry keeps one allocator per sequence.
+        for key in &touched.sequences {
+            match live.sequences.get(key) {
+                Some(sequence) => {
+                    self.sequences.insert(key.clone(), Arc::clone(sequence));
+                }
+                None => {
+                    self.sequences.remove(key);
                 }
             }
         }
@@ -788,6 +802,18 @@ impl Catalog {
                 }
                 None => {
                     committed.triggers.remove(key);
+                }
+            }
+        }
+        for key in &touched.sequences {
+            match live_db.sequences.get(key) {
+                Some(sequence) => {
+                    committed
+                        .sequences
+                        .insert(key.clone(), Arc::clone(sequence));
+                }
+                None => {
+                    committed.sequences.remove(key);
                 }
             }
         }

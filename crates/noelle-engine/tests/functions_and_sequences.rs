@@ -42,7 +42,7 @@ fn xact_state_tracks_active_and_inactive_transactions() {
 }
 
 #[test]
-fn trigger_throw_in_try_dooms_explicit_transaction_and_rejects_commit_3930() {
+fn trigger_throw_in_try_dooms_explicit_transaction_until_batch_end_3998() {
     let engine = Engine::new();
     let mut session = Session::new("demo", "sa");
 
@@ -62,8 +62,9 @@ fn trigger_throw_in_try_dooms_explicit_transaction_and_rejects_commit_3930() {
     );
 
     // Inside TRY with an explicit transaction, the trigger THROW dooms the tx.
-    let out = exec_ok(
-        &engine,
+    // The CATCH block still sees -1; at the end of the outermost batch SQL
+    // Server rolls the transaction back and reports 3998.
+    let out = engine.execute(
         &mut session,
         "DECLARE @state smallint, @tc int;
          BEGIN TRY
@@ -78,17 +79,14 @@ fn trigger_throw_in_try_dooms_explicit_transaction_and_rejects_commit_3930() {
          END CATCH;
          SELECT @state, @tc;",
     );
+    assert_eq!(out.error.as_ref().map(|e| e.number), Some(3998));
     assert_eq!(
         out.result_sets[0].rows,
         vec![vec![SqlValue::SmallInt(-1), SqlValue::Int(1)]]
     );
 
-    // Attempting COMMIT on the doomed transaction must fail with Msg 3930.
-    let commit = engine.execute(&mut session, "COMMIT TRAN");
-    assert_eq!(commit.error.as_ref().map(|e| e.number), Some(3930));
-
-    // ROLLBACK is allowed and restores the database and XACT_STATE().
-    exec_ok(&engine, &mut session, "ROLLBACK TRAN");
+    // The batch-end rollback already ended the transaction, so the next
+    // request starts clean and the failed rows are gone.
     let out = exec_ok(
         &engine,
         &mut session,
@@ -101,6 +99,53 @@ fn trigger_throw_in_try_dooms_explicit_transaction_and_rejects_commit_3930() {
             SqlValue::Int(0),
             SqlValue::Int(0),
         ]]
+    );
+}
+
+#[test]
+fn doomed_transaction_rejects_writes_but_allows_table_variables() {
+    let engine = Engine::new();
+    let mut session = Session::new("demo", "sa");
+
+    exec_ok(
+        &engine,
+        &mut session,
+        "CREATE TABLE dbo.items (id int PRIMARY KEY, v int)",
+    );
+    exec_ok(
+        &engine,
+        &mut session,
+        "CREATE TRIGGER dbo.trg_items_ins ON dbo.items AFTER INSERT AS
+         BEGIN
+             IF EXISTS (SELECT 1 FROM inserted WHERE v < 0)
+                 THROW 50001, 'negative value', 1;
+         END",
+    );
+
+    let out = engine.execute(
+        &mut session,
+        "DECLARE @t TABLE (x int);
+         BEGIN TRY
+             BEGIN TRAN;
+             INSERT INTO dbo.items VALUES (1, -1);
+         END TRY
+         BEGIN CATCH
+             INSERT INTO @t VALUES (7);
+             BEGIN TRY
+                 INSERT INTO dbo.items VALUES (2, 2);
+             END TRY
+             BEGIN CATCH
+                 SELECT ERROR_NUMBER() AS write_error,
+                        (SELECT COUNT(*) FROM @t) AS table_rows;
+             END CATCH;
+         END CATCH;",
+    );
+    // A table variable is not transactional, but a base-table write in a
+    // doomed transaction is Msg 3930. The batch-end rollback then reports 3998.
+    assert_eq!(out.error.as_ref().map(|e| e.number), Some(3998));
+    assert_eq!(
+        out.result_sets[0].rows,
+        vec![vec![SqlValue::Int(3930), SqlValue::Int(1)]]
     );
 }
 
@@ -584,4 +629,29 @@ fn alter_sequence_restart_drop_and_sys_sequences_catalog() {
     exec_ok(&engine, &mut session, "DROP SEQUENCE IF EXISTS dbo.counter");
     let err = engine.execute(&mut session, "DROP SEQUENCE dbo.counter");
     assert_eq!(err.error.as_ref().map(|e| e.number), Some(3701));
+}
+
+#[test]
+fn drop_sequence_is_blocked_by_a_default_constraint() {
+    let engine = Engine::new();
+    let mut session = Session::new("demo", "sa");
+
+    exec_ok(
+        &engine,
+        &mut session,
+        "CREATE SEQUENCE dbo.s START WITH 1;
+         CREATE TABLE dbo.t (id int DEFAULT (NEXT VALUE FOR dbo.s));",
+    );
+    let err = engine
+        .execute(&mut session, "DROP SEQUENCE dbo.s")
+        .error
+        .expect("a referenced sequence must not be dropped");
+    assert_eq!(err.number, 3729);
+
+    // Dropping the table releases the dependency.
+    exec_ok(
+        &engine,
+        &mut session,
+        "DROP TABLE dbo.t; DROP SEQUENCE dbo.s",
+    );
 }

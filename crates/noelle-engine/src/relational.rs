@@ -3199,6 +3199,11 @@ impl<'a> QueryExecutor<'a> {
                 geography_point(lat, lon, srid)
             }
             Expr::NextValueFor(name) => {
+                // A sequence advances outside the transaction, so a function
+                // that calls it is not the read-only body SQL Server compiles.
+                if ctx.session.function_depth > 0 {
+                    return Err(EngineError::invalid_function_operator("NEXT VALUE FOR", 1));
+                }
                 let sequence = self
                     .database
                     .sequence(name)
@@ -3745,7 +3750,12 @@ impl<'a> QueryExecutor<'a> {
                 Ok(SqlValue::Bit(value.is_null()))
             }
             "GETDATE" | "SYSDATETIME" => Ok(SqlValue::DateTime(ctx.session.now)),
-            "NEWID" => Ok(SqlValue::Guid(Uuid::new_v4())),
+            "NEWID" => {
+                if ctx.session.function_depth > 0 {
+                    return Err(EngineError::invalid_function_operator("NEWID", 1));
+                }
+                Ok(SqlValue::Guid(Uuid::new_v4()))
+            }
             "DB_NAME" => Ok(SqlValue::String(ctx.session.database.clone())),
             "DB_ID" => {
                 let name = match args.first() {
@@ -4488,6 +4498,17 @@ impl<'a> QueryExecutor<'a> {
             Statement::Update(_) => Err(EngineError::invalid_function_operator("UPDATE", 1)),
             Statement::Delete(_) => Err(EngineError::invalid_function_operator("DELETE", 1)),
             Statement::Truncate(_) => Err(EngineError::invalid_function_operator("TRUNCATE", 1)),
+            Statement::DeclareTable(_) => {
+                Err(EngineError::invalid_function_operator("DECLARE TABLE", 1))
+            }
+            Statement::Select(_) => Err(EngineError::invalid_function_operator("SELECT", 1)),
+            Statement::Raiserror { .. } => {
+                Err(EngineError::invalid_function_operator("RAISERROR", 1))
+            }
+            Statement::Print(_) => Err(EngineError::invalid_function_operator("PRINT", 1)),
+            Statement::TryCatch { .. } => {
+                Err(EngineError::invalid_function_operator("TRY/CATCH", 1))
+            }
             Statement::BeginTransaction
             | Statement::CommitTransaction
             | Statement::RollbackTransaction
@@ -4512,10 +4533,7 @@ impl<'a> QueryExecutor<'a> {
             | Statement::CreateSequence(_)
             | Statement::AlterSequence(_)
             | Statement::Drop(_) => Err(EngineError::invalid_function_operator("DDL", 1)),
-            other => Err(EngineError::invalid_function_operator(
-                &format!("{other:?}"),
-                1,
-            )),
+            _ => Err(EngineError::invalid_function_operator("statement", 1)),
         }
     }
 
@@ -5787,6 +5805,7 @@ fn unpivot_relation(relation: &Relation, factor: &TableFactor) -> Result<Relatio
 
     let mut unpivot_indices: Vec<(usize, &str)> = Vec::with_capacity(columns.len());
     let mut unpivot_set: HashSet<usize> = HashSet::with_capacity(columns.len());
+    let mut value_type = None;
     for (col_name, label) in columns {
         let Some(index) = relation
             .fields
@@ -5795,19 +5814,47 @@ fn unpivot_relation(relation: &Relation, factor: &TableFactor) -> Result<Relatio
         else {
             return Err(column_not_found(col_name));
         };
+        if !unpivot_set.insert(index) {
+            // SQL Server's 8156: the same source column may not appear twice.
+            return Err(EngineError::new(
+                8156,
+                16,
+                1,
+                format!(
+                    "The column '{col_name}' was specified multiple times for '{}'.",
+                    alias.as_deref().unwrap_or(name_column)
+                ),
+                1,
+            ));
+        }
+        // Every column in the list feeds one output column, so SQL Server
+        // requires them to share a type exactly; a wider type would silently
+        // truncate or zero the narrower values on the wire.
+        let field_type = relation.fields[index].data_type;
+        match value_type {
+            None => value_type = Some(field_type),
+            Some(expected) if expected != field_type => {
+                return Err(EngineError::new(
+                    8167,
+                    16,
+                    1,
+                    format!(
+                        "The type of column '{col_name}' conflicts with the type of other \
+                         columns specified in the UNPIVOT list."
+                    ),
+                    1,
+                ));
+            }
+            Some(_) => {}
+        }
         unpivot_indices.push((index, label.as_str()));
-        unpivot_set.insert(index);
     }
 
     let kept_indices: Vec<usize> = (0..relation.fields.len())
         .filter(|index| !unpivot_set.contains(index))
         .collect();
 
-    let value_type = unpivot_indices
-        .iter()
-        .map(|(index, _)| relation.fields[*index].data_type)
-        .reduce(|left, right| coalesce_type([left, right]))
-        .unwrap_or(SqlType::NVarChar { length: MAX_LENGTH });
+    let value_type = value_type.unwrap_or(SqlType::NVarChar { length: MAX_LENGTH });
 
     let mut fields: Vec<Field> = kept_indices
         .iter()

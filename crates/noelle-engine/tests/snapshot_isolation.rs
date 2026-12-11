@@ -413,3 +413,21 @@ fn snapshot_isolation_waits_for_uncommitted_writer_then_conflicts_on_commit_or_s
         );
     }
 }
+
+#[test]
+fn rcsi_reads_see_a_committed_sequence() {
+    let engine = Engine::new();
+    let mut session = Session::new("demo", "sa");
+    let outcome = engine.execute(
+        &mut session,
+        "ALTER DATABASE demo SET READ_COMMITTED_SNAPSHOT ON;
+         CREATE SEQUENCE dbo.s START WITH 10 INCREMENT BY 1;",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+    // RCSI resolves the sequence through the committed catalog; the runtime
+    // counter is shared with the live object.
+    let out = engine.execute(&mut session, "SELECT NEXT VALUE FOR dbo.s");
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.result_sets[0].rows, vec![vec![SqlValue::BigInt(10)]]);
+}

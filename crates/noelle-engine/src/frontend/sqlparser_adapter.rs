@@ -2276,6 +2276,53 @@ fn lower_window_frame(frame: &ast::WindowFrame, line: u32) -> Result<ir::WindowF
             line,
         ));
     }
+    // SQL Server only accepts UNBOUNDED and CURRENT ROW for RANGE. Numeric
+    // offsets are a ROWS feature; accepting them here would answer a query
+    // the production server rejects.
+    if units == ir::WindowFrameUnits::Range
+        && (matches!(
+            start_bound,
+            ir::WindowFrameBound::Preceding(_) | ir::WindowFrameBound::Following(_)
+        ) || matches!(
+            end_bound,
+            ir::WindowFrameBound::Preceding(_) | ir::WindowFrameBound::Following(_)
+        ))
+    {
+        return Err(EngineError::new(
+            4194,
+            15,
+            1,
+            "RANGE is only supported with UNBOUNDED and CURRENT ROW window frame delimiters.",
+            line,
+        ));
+    }
+    // A frame whose start is FOLLOWING and whose end is CURRENT ROW or
+    // PRECEDING is empty in every row; SQL Server rejects the syntax.
+    if matches!(start_bound, ir::WindowFrameBound::Following(_))
+        && matches!(
+            end_bound,
+            ir::WindowFrameBound::CurrentRow | ir::WindowFrameBound::Preceding(_)
+        )
+    {
+        return Err(EngineError::new(
+            102,
+            15,
+            1,
+            "Incorrect syntax near the window frame bound.",
+            line,
+        ));
+    }
+    if matches!(start_bound, ir::WindowFrameBound::CurrentRow)
+        && matches!(end_bound, ir::WindowFrameBound::Preceding(_))
+    {
+        return Err(EngineError::new(
+            102,
+            15,
+            1,
+            "Incorrect syntax near the window frame bound.",
+            line,
+        ));
+    }
     Ok(ir::WindowFrame {
         units,
         start_bound,

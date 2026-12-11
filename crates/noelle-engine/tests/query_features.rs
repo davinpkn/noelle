@@ -241,6 +241,23 @@ fn format_in_procedural_variable_and_error_cases() {
         .error
         .expect("varchar argument should error");
     assert_eq!(err.number, 8116);
+
+    // Percent scaling near Decimal::MAX must raise 8115, not panic the worker.
+    let err = engine
+        .execute(
+            &mut session,
+            "SELECT FORMAT(CAST(79228162514264337593543950335 AS decimal(38,0)), 'P')",
+        )
+        .error
+        .expect("percent overflow should error");
+    assert_eq!(err.number, 8115);
+
+    // A finite float above rust_decimal's range is not "Infinity".
+    let value = scalar(&engine, "SELECT FORMAT(CAST(1e300 AS float), 'G')");
+    let SqlValue::String(text) = value else {
+        panic!("FORMAT should return a string");
+    };
+    assert_eq!(text, "1E+300");
 }
 
 // ============================================================================
@@ -318,6 +335,33 @@ fn unpivot_derived_table_and_aggregation() {
             vec![SqlValue::String("m2".to_owned()), SqlValue::Int(20)],
         ]
     );
+}
+
+#[test]
+fn unpivot_rejects_mixed_types_and_duplicate_columns() {
+    let engine = Engine::new();
+    let mut session = Session::new("demo", "sa");
+
+    // int and bigint cannot share the value column.
+    let err = engine
+        .execute(
+            &mut session,
+            "SELECT * FROM (SELECT CAST(1 AS int) a, CAST(2 AS bigint) b) t
+             UNPIVOT (v FOR k IN (a, b)) u",
+        )
+        .error
+        .expect("mixed UNPIVOT types should error");
+    assert_eq!(err.number, 8167);
+
+    let err = engine
+        .execute(
+            &mut session,
+            "SELECT * FROM (SELECT CAST(1 AS int) a) t
+             UNPIVOT (v FOR k IN (a, a)) u",
+        )
+        .error
+        .expect("duplicate UNPIVOT column should error");
+    assert_eq!(err.number, 8156);
 }
 
 #[test]
@@ -565,27 +609,19 @@ fn window_first_value_last_value_min_max_with_frames_and_partitions() {
 }
 
 #[test]
-fn window_range_numeric_offsets_and_invalid_bounds() {
+fn window_range_rejects_numeric_offsets_and_invalid_bounds() {
     let engine = Engine::new();
-    let rs = run(
-        &engine,
-        "SELECT
-             x,
-             SUM(x) OVER (ORDER BY x RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING) AS near_sum
-         FROM (VALUES (10), (12), (20), (24)) AS t(x)
-         ORDER BY x",
-    );
-    assert_eq!(
-        rs.rows,
-        vec![
-            vec![SqlValue::Int(10), SqlValue::Int(22)],
-            vec![SqlValue::Int(12), SqlValue::Int(22)],
-            vec![SqlValue::Int(20), SqlValue::Int(44)],
-            vec![SqlValue::Int(24), SqlValue::Int(44)],
-        ]
-    );
-
     let mut session = Session::new("demo", "sa");
+
+    // SQL Server only allows UNBOUNDED and CURRENT ROW in a RANGE frame.
+    let err = engine
+        .execute(
+            &mut session,
+            "SELECT SUM(x) OVER (ORDER BY x RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING) FROM (VALUES (1)) AS t(x)",
+        )
+        .error
+        .expect("numeric RANGE offsets should error");
+    assert_eq!(err.number, 4194);
     let err = engine
         .execute(
             &mut session,
@@ -603,4 +639,13 @@ fn window_range_numeric_offsets_and_invalid_bounds() {
         .error
         .expect("UNBOUNDED PRECEDING as end should error");
     assert_eq!(err.number, 4192);
+
+    let err = engine
+        .execute(
+            &mut session,
+            "SELECT SUM(x) OVER (ORDER BY x ROWS BETWEEN 1 FOLLOWING AND CURRENT ROW) FROM (VALUES (1)) AS t(x)",
+        )
+        .error
+        .expect("a FOLLOWING start with a CURRENT ROW end should error");
+    assert_eq!(err.number, 102);
 }
