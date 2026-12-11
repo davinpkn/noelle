@@ -1777,7 +1777,12 @@ fn index_columns(columns: &[ast::IndexColumn], line: u32) -> Result<Vec<String>,
 
 fn lower_expr(expr: &SqlExpr, line: u32) -> Result<ir::Expr, EngineError> {
     match expr {
-        SqlExpr::Value(value) => Ok(ir::Expr::Literal(lower_value(&value.value, line)?)),
+        SqlExpr::Value(value) => match &value.value {
+            Value::Placeholder(text) if text.eq_ignore_ascii_case("$action") => {
+                Ok(ir::Expr::Identifier("$action".to_owned()))
+            }
+            other => Ok(ir::Expr::Literal(lower_value(other, line)?)),
+        },
         SqlExpr::Identifier(ident) => Ok(lower_ident(&ident.value)),
         SqlExpr::CompoundIdentifier(parts) => Ok(ir::Expr::CompoundIdentifier(
             parts.iter().map(|part| part.value.clone()).collect(),

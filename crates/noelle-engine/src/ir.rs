@@ -19,6 +19,7 @@ pub enum Statement {
     Insert(Insert),
     Update(Update),
     Delete(Delete),
+    Merge(Box<Merge>),
     /// `TRUNCATE TABLE <table>`.
     Truncate(Truncate),
     /// `DROP TABLE [IF EXISTS] <table>`.
@@ -159,8 +160,13 @@ pub enum Statement {
         path: String,
     },
     DropDatabase(String),
-    /// `ALTER DATABASE <name> SET SINGLE_USER …`: accepted and ignored.
-    AlterDatabase(String),
+    /// `ALTER DATABASE <name> SET …`: toggles `ALLOW_SNAPSHOT_ISOLATION` and
+    /// `READ_COMMITTED_SNAPSHOT`; other options (such as `SINGLE_USER`) are
+    /// accepted and ignored.
+    AlterDatabase {
+        database: String,
+        option: AlterDatabaseOption,
+    },
     BeginTransaction,
     CommitTransaction,
     RollbackTransaction,
@@ -181,6 +187,14 @@ pub enum Statement {
     /// A `GO` boundary. It is not a statement; it tells the executor to reset
     /// batch-local state before the statements that follow.
     BatchSeparator,
+}
+
+/// Option toggled by `ALTER DATABASE <name> SET …`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlterDatabaseOption {
+    AllowSnapshotIsolation(bool),
+    ReadCommittedSnapshot(bool),
+    Other,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -558,6 +572,46 @@ pub struct Delete {
     pub qualifier: Option<String>,
     /// `WITH … DELETE`: the CTEs the target's sources may name.
     pub with: Vec<Cte>,
+}
+
+/// `MERGE [TOP (n)] [INTO] <target> [[AS] t] USING <source> [[AS] s] ON <condition> ...`
+#[derive(Debug, Clone, PartialEq)]
+pub struct Merge {
+    pub with: Vec<Cte>,
+    pub limit: Option<Expr>,
+    pub target: String,
+    pub target_alias: Option<String>,
+    pub source: TableWithJoins,
+    pub on: Expr,
+    pub clauses: Vec<MergeClause>,
+    pub output: Vec<SelectItem>,
+    pub output_into: Option<String>,
+    pub output_into_columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeClause {
+    pub kind: MergeClauseKind,
+    pub predicate: Option<Expr>,
+    pub action: MergeAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeClauseKind {
+    Matched,
+    NotMatchedByTarget,
+    NotMatchedBySource,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MergeAction {
+    Update(Vec<Assignment>),
+    Delete,
+    Insert {
+        columns: Vec<String>,
+        /// `None` for `DEFAULT VALUES`.
+        values: Option<Vec<Expr>>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

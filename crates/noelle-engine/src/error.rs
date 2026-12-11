@@ -326,6 +326,56 @@ impl EngineError {
         )
     }
 
+    /// Msg 8672 — `MERGE` matched the same target row more than once for
+    /// update or delete.
+    #[must_use]
+    pub fn merge_duplicate_match(line: u32) -> Self {
+        Self::new(
+            86_72,
+            16,
+            1,
+            "The MERGE statement attempted to UPDATE or DELETE the same row more than once. \
+             This happens when a target row matches more than one source row. A MERGE statement \
+             cannot UPDATE/DELETE the same row of the target table multiple times. Refine the ON \
+             clause to ensure a target row matches at most one source row, or use the GROUP BY \
+             clause to group the source rows.",
+            line,
+        )
+    }
+
+    /// Msg 3960 — `SNAPSHOT` isolation update conflict.
+    #[must_use]
+    pub fn snapshot_update_conflict(table: &str, database: &str, line: u32) -> Self {
+        Self::new(
+            39_60,
+            16,
+            2,
+            format!(
+                "Snapshot isolation transaction aborted due to update conflict. You cannot use \
+                 snapshot isolation to access table '{table}' directly or indirectly in database \
+                 '{database}' to update, delete, or modify the row that has been modified or \
+                 deleted by another transaction. Retry the transaction."
+            ),
+            line,
+        )
+    }
+
+    /// Msg 3952 — `SNAPSHOT` isolation is not enabled on the database.
+    #[must_use]
+    pub fn snapshot_not_allowed(database: &str, line: u32) -> Self {
+        Self::new(
+            39_52,
+            16,
+            1,
+            format!(
+                "Snapshot isolation transaction failed accessing database '{database}' because \
+                 snapshot isolation is not allowed in this database. Use ALTER DATABASE to allow \
+                 snapshot isolation."
+            ),
+            line,
+        )
+    }
+
     /// Another session's lock blocks the statement; see [`Self::LOCK_WAIT`].
     #[must_use]
     pub fn lock_wait() -> Self {

@@ -76,6 +76,7 @@ enum ObjectKind {
 pub struct RowUndo {
     pub key: Vec<noelle_types::SqlValue>,
     pub before: Option<Vec<noelle_types::SqlValue>>,
+    pub after: Option<Vec<noelle_types::SqlValue>>,
 }
 
 impl Touched {
@@ -198,6 +199,43 @@ fn restore_rows(table: &mut Table, rows: &[RowUndo]) {
     }
 }
 
+/// Applies the row changes recorded for one table forward, oldest first.
+pub(crate) fn apply_rows(table: &mut Table, rows: &[RowUndo]) {
+    let Some(primary_key) = table.primary_key.clone() else {
+        return;
+    };
+    let Some(indices) = primary_key
+        .columns
+        .iter()
+        .map(|column| table.column_index(column))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    for undo in rows {
+        let position = table.rows.iter().position(|row| {
+            indices
+                .iter()
+                .zip(&undo.key)
+                .all(|(index, value)| crate::executor::values_equal(&row[*index], value))
+        });
+        match (&undo.after, position) {
+            (Some(after), Some(position)) => table.rows[position] = after.clone(),
+            (Some(after), None) => table.rows.push(after.clone()),
+            (None, Some(position)) => {
+                table.rows.remove(position);
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+/// Canonical string key for a primary-key value tuple, matching
+/// `executor::row_lock_key`.
+pub(crate) fn row_key_string(key: &[noelle_types::SqlValue]) -> String {
+    crate::locks::row_key(key)
+}
+
 /// One database. A tenant maps to one of these.
 ///
 /// Objects are shared behind `Arc`, so cloning a database (a statement's
@@ -219,6 +257,10 @@ pub struct Database {
     /// statement or transaction keeps its counts, as SQL Server's plan cache
     /// does; each engine's databases start from zero.
     pub procedure_stats: Arc<std::sync::Mutex<BTreeMap<i32, i64>>>,
+    /// `ALTER DATABASE <db> SET ALLOW_SNAPSHOT_ISOLATION ON/OFF`.
+    pub allow_snapshot_isolation: bool,
+    /// `ALTER DATABASE <db> SET READ_COMMITTED_SNAPSHOT ON/OFF`.
+    pub read_committed_snapshot: bool,
 }
 
 impl Database {
@@ -231,6 +273,65 @@ impl Database {
             routines: BTreeMap::new(),
             triggers: BTreeMap::new(),
             procedure_stats: Arc::default(),
+            allow_snapshot_isolation: false,
+            read_committed_snapshot: false,
+        }
+    }
+
+    /// Overlays a session's own uncommitted `touched` changes (from `live`) onto
+    /// this snapshot database so a `SNAPSHOT` or `RCSI` transaction sees its own
+    /// uncommitted writes without seeing any other session's uncommitted writes.
+    pub(crate) fn apply_touched_overlay(&mut self, live: &Database, touched: &Touched) {
+        if touched.is_empty() || normalize(&touched.database) != normalize(&self.name) {
+            return;
+        }
+        for key in &touched.tables {
+            let Some(live_table) = live.tables.get(key) else {
+                self.tables.remove(key);
+                continue;
+            };
+            if !self.tables.contains_key(key)
+                || touched.unkeyed.contains(key)
+                || !touched.rows.contains_key(key)
+            {
+                self.tables.insert(key.clone(), Arc::clone(live_table));
+                continue;
+            }
+            if let Some(rows) = touched.rows.get(key)
+                && let Some(table) = self.tables.get_mut(key).map(Arc::make_mut)
+            {
+                apply_rows(table, rows);
+            }
+        }
+        for key in &touched.views {
+            match live.views.get(key) {
+                Some(view) => {
+                    self.views.insert(key.clone(), Arc::clone(view));
+                }
+                None => {
+                    self.views.remove(key);
+                }
+            }
+        }
+        for key in &touched.routines {
+            match live.routines.get(key) {
+                Some(routine) => {
+                    self.routines.insert(key.clone(), Arc::clone(routine));
+                }
+                None => {
+                    self.routines.remove(key);
+                }
+            }
+        }
+        for key in &touched.triggers {
+            match live.triggers.get(key) {
+                Some(trigger) => {
+                    self.triggers.insert(key.clone(), Arc::clone(trigger));
+                }
+                None => {
+                    self.triggers.remove(key);
+                }
+            }
         }
     }
 
@@ -548,6 +649,82 @@ impl Catalog {
                 }
                 None => {
                     current.remove_trigger(key);
+                }
+            }
+        }
+    }
+
+    /// Applies the committed changes in `touched` (using `live` for DDL and
+    /// unkeyed tables) into this committed catalog, and records the commit
+    /// sequence number for every modified row/table in `row_versions`.
+    pub(crate) fn apply_touched(
+        &mut self,
+        live: &Catalog,
+        touched: &Touched,
+        commit_seq: u64,
+        row_versions: &mut std::collections::HashMap<(String, String, String), u64>,
+    ) {
+        if touched.is_empty() {
+            return;
+        }
+        let db_norm = normalize(&touched.database);
+        let (Some(committed), Some(live_db)) = (
+            self.database_mut(&touched.database),
+            live.database(&touched.database),
+        ) else {
+            return;
+        };
+        for key in &touched.tables {
+            let Some(live_table) = live_db.tables.get(key) else {
+                committed.tables.remove(key);
+                row_versions.insert((db_norm.clone(), key.clone(), String::new()), commit_seq);
+                continue;
+            };
+            if !committed.tables.contains_key(key)
+                || touched.unkeyed.contains(key)
+                || !touched.rows.contains_key(key)
+            {
+                committed.tables.insert(key.clone(), Arc::clone(live_table));
+                row_versions.insert((db_norm.clone(), key.clone(), String::new()), commit_seq);
+                continue;
+            }
+            if let Some(rows) = touched.rows.get(key)
+                && let Some(table) = committed.tables.get_mut(key).map(Arc::make_mut)
+            {
+                apply_rows(table, rows);
+                for undo in rows {
+                    let row_key = row_key_string(&undo.key);
+                    row_versions.insert((db_norm.clone(), key.clone(), row_key), commit_seq);
+                }
+            }
+        }
+        for key in &touched.views {
+            match live_db.views.get(key) {
+                Some(view) => {
+                    committed.views.insert(key.clone(), Arc::clone(view));
+                }
+                None => {
+                    committed.views.remove(key);
+                }
+            }
+        }
+        for key in &touched.routines {
+            match live_db.routines.get(key) {
+                Some(routine) => {
+                    committed.routines.insert(key.clone(), Arc::clone(routine));
+                }
+                None => {
+                    committed.routines.remove(key);
+                }
+            }
+        }
+        for key in &touched.triggers {
+            match live_db.triggers.get(key) {
+                Some(trigger) => {
+                    committed.triggers.insert(key.clone(), Arc::clone(trigger));
+                }
+                None => {
+                    committed.triggers.remove(key);
                 }
             }
         }

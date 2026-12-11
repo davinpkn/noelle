@@ -26,7 +26,7 @@ pub struct SchemaReport {
 
 /// Loads `source` into `database`, creating the database if needed.
 pub fn load(engine: &Engine, database: &str, source: &str) -> Result<(), EngineError> {
-    engine.catalog_mut().ensure_database(database);
+    engine.ensure_database(database);
     let mut session = Session::new(database, "schema_loader");
 
     for batch in batches(source) {
@@ -43,7 +43,7 @@ pub fn load(engine: &Engine, database: &str, source: &str) -> Result<(), EngineE
 /// Used for an external reference schema: an unsupported view or procedure
 /// should not prevent the tables and the rest of the catalog from loading.
 pub fn load_lenient(engine: &Engine, database: &str, source: &str) -> SchemaReport {
-    engine.catalog_mut().ensure_database(database);
+    engine.ensure_database(database);
     let mut session = Session::new(database, "schema_loader");
     let mut report = SchemaReport::default();
 

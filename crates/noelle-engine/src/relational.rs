@@ -71,6 +71,14 @@ impl std::fmt::Debug for NameIndex {
 }
 
 impl Relation {
+    pub(crate) fn from_fields(fields: Vec<Field>, rows: Vec<Vec<SqlValue>>) -> Self {
+        Self {
+            fields,
+            rows,
+            names: NameIndex::default(),
+        }
+    }
+
     /// The positions of the fields named `name`, already normalised.
     fn fields_named(&self, name: &str) -> Vec<usize> {
         let build = || {
@@ -1636,6 +1644,9 @@ impl<'a> QueryExecutor<'a> {
         reachable: Option<&RowFilter<'_>>,
     ) -> Result<(), EngineError> {
         let session = ctx.session;
+        if session.isolation_level() == 5 && !self.database.allow_snapshot_isolation {
+            return Err(EngineError::snapshot_not_allowed(&self.database.name, 1));
+        }
         let Some(locks) = &session.lock_manager else {
             return Ok(());
         };
@@ -1668,6 +1679,7 @@ impl<'a> QueryExecutor<'a> {
             || hinted("READUNCOMMITTED")
             || hinted("READPAST")
             || session.reads_uncommitted()
+            || session.is_reading_snapshot()
         {
             return Ok(());
         }
@@ -1733,6 +1745,9 @@ impl<'a> QueryExecutor<'a> {
         hold: bool,
     ) -> Result<(), EngineError> {
         let session = ctx.session;
+        if session.isolation_level() == 5 && !self.database.allow_snapshot_isolation {
+            return Err(EngineError::snapshot_not_allowed(&self.database.name, 1));
+        }
         let Some(locks) = &session.lock_manager else {
             return Ok(());
         };

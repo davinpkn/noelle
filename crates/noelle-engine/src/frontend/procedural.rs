@@ -390,7 +390,7 @@ impl Lexer<'_> {
 }
 
 fn is_identifier_start(character: char) -> bool {
-    character.is_alphabetic() || matches!(character, '_' | '#')
+    character.is_alphabetic() || matches!(character, '_' | '#' | '$')
 }
 
 fn decode_hex(digits: &str) -> Option<Vec<u8>> {
@@ -643,7 +643,9 @@ impl Parser<'_> {
                 self.pos = self.statement_end(self.pos);
                 Ok(ir::Statement::NoOp)
             }
-            "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" | "WITH" => self.parse_general(),
+            "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "TRUNCATE" | "WITH" => {
+                self.parse_general()
+            }
             "END" | "ELSE" => Err(EngineError::syntax_near(&word, line)),
             _ => Err(EngineError::unsupported(word, line)),
         }
@@ -1672,6 +1674,26 @@ impl Parser<'_> {
         if self.current_is_word("DATABASE") {
             self.pos += 1;
             let database = self.parse_object_name()?;
+            let mut option = ir::AlterDatabaseOption::Other;
+            if self.eat_word("SET") {
+                if self.eat_word("ALLOW_SNAPSHOT_ISOLATION") {
+                    if self.eat_word("ON") {
+                        option = ir::AlterDatabaseOption::AllowSnapshotIsolation(true);
+                    } else if self.eat_word("OFF") {
+                        option = ir::AlterDatabaseOption::AllowSnapshotIsolation(false);
+                    } else {
+                        return Err(EngineError::syntax_near("ALLOW_SNAPSHOT_ISOLATION", line));
+                    }
+                } else if self.eat_word("READ_COMMITTED_SNAPSHOT") {
+                    if self.eat_word("ON") {
+                        option = ir::AlterDatabaseOption::ReadCommittedSnapshot(true);
+                    } else if self.eat_word("OFF") {
+                        option = ir::AlterDatabaseOption::ReadCommittedSnapshot(false);
+                    } else {
+                        return Err(EngineError::syntax_near("READ_COMMITTED_SNAPSHOT", line));
+                    }
+                }
+            }
             // `WITH ROLLBACK IMMEDIATE` contains a statement keyword, so this
             // option list is skipped to the semicolon rather than to a word.
             while let Some(token) = self.current() {
@@ -1680,7 +1702,7 @@ impl Parser<'_> {
                 }
                 self.pos += 1;
             }
-            return Ok(ir::Statement::AlterDatabase(database));
+            return Ok(ir::Statement::AlterDatabase { database, option });
         }
         if self.current_is_word("PROC") || self.current_is_word("PROCEDURE") {
             self.pos += 1;
@@ -2195,21 +2217,25 @@ impl Parser<'_> {
         if end == start {
             return Err(EngineError::syntax_near(&self.token_text(), line));
         }
-        // `WITH cte AS (…) DELETE|UPDATE …`: sqlparser cannot parse a
+        // `WITH cte AS (…) DELETE|UPDATE|MERGE …`: sqlparser cannot parse a
         // data-modifying CTE, so the CTE list and the statement are lowered
         // apart.
         if self.tokens[start].is_word("WITH")
             && let Some(body) = self.cte_list_end(start)
-            && self
-                .tokens
-                .get(body)
-                .is_some_and(|token| token.is_word("DELETE") || token.is_word("UPDATE"))
+            && self.tokens.get(body).is_some_and(|token| {
+                token.is_word("DELETE") || token.is_word("UPDATE") || token.is_word("MERGE")
+            })
         {
             let cte_text = format!("{} SELECT 1", self.slice(start, body));
             let cte_statement = sqlparser_adapter::parse_statement_text(&cte_text, line)?;
             let ir::Statement::Select(cte_query) = cte_statement else {
                 return Err(EngineError::unsupported("WITH … statement", line));
             };
+            if self.tokens[body].is_word("MERGE") {
+                let statement = self.parse_merge(body, end, cte_query.with, line)?;
+                self.pos = raw_end;
+                return Ok(statement);
+            }
             if self.tokens[body].is_word("DELETE") {
                 let delete = match self.parse_delete_from(body, end, line) {
                     Some(result) => result?,
@@ -2229,6 +2255,11 @@ impl Parser<'_> {
             update.with = cte_query.with;
             self.pos = raw_end;
             return Ok(ir::Statement::Update(update));
+        }
+        if self.tokens[start].is_word("MERGE") {
+            let statement = self.parse_merge(start, end, Vec::new(), line)?;
+            self.pos = raw_end;
+            return Ok(statement);
         }
         // `DELETE [alias] FROM <target> FROM <sources>`: sqlparser does not
         // know the second FROM, so the sources are parsed as a SELECT.
@@ -2426,6 +2457,424 @@ impl Parser<'_> {
             qualifier: Some(qualifier),
             with: Vec::new(),
         })))
+    }
+
+    /// Parses T-SQL `MERGE [TOP (n)] [INTO] <target> [[AS] t] USING <source> [[AS] s]
+    /// ON <condition> WHEN ... [OUTPUT ... [INTO ...]]`.
+    fn parse_merge(
+        &self,
+        start: usize,
+        end: usize,
+        with: Vec<ir::Cte>,
+        line: u32,
+    ) -> Result<ir::Statement, EngineError> {
+        let mut idx = start + 1; // past MERGE
+        let limit = if idx < end && self.tokens[idx].is_word("TOP") {
+            let (expr, next) = self.split_top(idx, end, line)?;
+            idx = next;
+            if idx < end && self.tokens[idx].is_word("PERCENT") {
+                return Err(EngineError::unsupported("MERGE TOP … PERCENT", line));
+            }
+            Some(expr)
+        } else {
+            None
+        };
+        if idx < end && self.tokens[idx].is_word("INTO") {
+            idx += 1;
+        }
+        let (target, next_idx) = self.parse_merge_table_ref(idx, end, line)?;
+        idx = next_idx;
+        // Skip an inline `WITH (...)` table hint if `hints.rs` left one.
+        if idx < end
+            && self.tokens[idx].is_word("WITH")
+            && self
+                .tokens
+                .get(idx + 1)
+                .is_some_and(|token| token.is_symbol("("))
+            && let Some(close) = self.matching_paren(idx + 1).filter(|&c| c < end)
+        {
+            idx = close + 1;
+        }
+        let target_alias = if idx < end && self.tokens[idx].is_word("AS") {
+            idx += 1;
+            let alias = self
+                .tokens
+                .get(idx)
+                .and_then(Token::word)
+                .ok_or_else(|| EngineError::syntax_near("AS", line))?
+                .to_owned();
+            idx += 1;
+            Some(alias)
+        } else if idx < end
+            && !self.tokens[idx].is_word("USING")
+            && let Some(word) = self.tokens[idx].word()
+        {
+            idx += 1;
+            Some(word.to_owned())
+        } else {
+            None
+        };
+        if idx >= end || !self.tokens[idx].is_word("USING") {
+            return Err(EngineError::syntax_near("MERGE", line));
+        }
+        idx += 1; // past USING
+        let on_pos = self
+            .top_level_word(idx, end, &["ON"])
+            .ok_or_else(|| EngineError::syntax_near("USING", line))?;
+        let source_text = self.slice(idx, on_pos).trim();
+        if source_text.is_empty() {
+            return Err(EngineError::syntax_near("USING", line));
+        }
+        let (mut sources, _) = self.parse_sources(&format!("SELECT * FROM {source_text}"), line)?;
+        if sources.len() != 1 {
+            return Err(EngineError::syntax_near("USING", line));
+        }
+        let source = sources.remove(0);
+        idx = on_pos + 1; // past ON
+
+        let first_when = self
+            .top_level_word(idx, end, &["WHEN"])
+            .ok_or_else(|| EngineError::syntax_near("ON", line))?;
+        let on_text = self.slice(idx, first_when).trim();
+        let on = sqlparser_adapter::parse_expression_text(on_text, line)?;
+        idx = first_when;
+
+        let clauses_end = self.top_level_word(idx, end, &["OUTPUT"]).unwrap_or(end);
+        let mut clauses = Vec::new();
+        while idx < clauses_end {
+            if !self.tokens[idx].is_word("WHEN") {
+                return Err(EngineError::syntax_near("WHEN", line));
+            }
+            idx += 1;
+            let kind = if idx < clauses_end && self.tokens[idx].is_word("MATCHED") {
+                idx += 1;
+                ir::MergeClauseKind::Matched
+            } else if idx + 1 < clauses_end
+                && self.tokens[idx].is_word("NOT")
+                && self.tokens[idx + 1].is_word("MATCHED")
+            {
+                idx += 2;
+                if idx + 1 < clauses_end
+                    && self.tokens[idx].is_word("BY")
+                    && self.tokens[idx + 1].is_word("SOURCE")
+                {
+                    idx += 2;
+                    ir::MergeClauseKind::NotMatchedBySource
+                } else if idx + 1 < clauses_end
+                    && self.tokens[idx].is_word("BY")
+                    && self.tokens[idx + 1].is_word("TARGET")
+                {
+                    idx += 2;
+                    ir::MergeClauseKind::NotMatchedByTarget
+                } else {
+                    ir::MergeClauseKind::NotMatchedByTarget
+                }
+            } else {
+                return Err(EngineError::syntax_near("WHEN", line));
+            };
+
+            let then_pos = self
+                .top_level_word(idx, clauses_end, &["THEN"])
+                .ok_or_else(|| EngineError::syntax_near("WHEN", line))?;
+            let predicate = if idx < then_pos {
+                if !self.tokens[idx].is_word("AND") {
+                    return Err(EngineError::syntax_near("WHEN", line));
+                }
+                let pred_text = self.slice(idx + 1, then_pos).trim();
+                Some(sqlparser_adapter::parse_expression_text(pred_text, line)?)
+            } else {
+                None
+            };
+            idx = then_pos + 1; // past THEN
+
+            let action_end = self
+                .top_level_word(idx, clauses_end, &["WHEN"])
+                .unwrap_or(clauses_end);
+            let action = self.parse_merge_action(idx, action_end, kind, line)?;
+            clauses.push(ir::MergeClause {
+                kind,
+                predicate,
+                action,
+            });
+            idx = action_end;
+        }
+
+        let parsed_output = if clauses_end < end {
+            self.parse_merge_output(clauses_end + 1, end, line)?
+        } else {
+            ParsedMergeOutput::default()
+        };
+
+        Ok(ir::Statement::Merge(Box::new(ir::Merge {
+            with,
+            limit,
+            target,
+            target_alias,
+            source,
+            on,
+            clauses,
+            output: parsed_output.items,
+            output_into: parsed_output.into,
+            output_into_columns: parsed_output.into_columns,
+        })))
+    }
+
+    /// Parses a target table reference (base table, `#temp`, or `@table_var`).
+    fn parse_merge_table_ref(
+        &self,
+        start: usize,
+        end: usize,
+        line: u32,
+    ) -> Result<(String, usize), EngineError> {
+        if start >= end {
+            return Err(EngineError::syntax_near("MERGE", line));
+        }
+        if let TokenKind::Variable(name) = &self.tokens[start].kind {
+            return Ok((format!("@{name}"), start + 1));
+        }
+        let ref_end = self
+            .object_reference_end(start)
+            .ok_or_else(|| EngineError::syntax_near("MERGE", line))?;
+        let text = self.slice(start, ref_end).trim().to_owned();
+        Ok((text, ref_end))
+    }
+
+    fn parse_merge_action(
+        &self,
+        start: usize,
+        end: usize,
+        kind: ir::MergeClauseKind,
+        line: u32,
+    ) -> Result<ir::MergeAction, EngineError> {
+        if start >= end {
+            return Err(EngineError::syntax_near("THEN", line));
+        }
+        if self.tokens[start].is_word("DELETE") {
+            if kind == ir::MergeClauseKind::NotMatchedByTarget {
+                return Err(EngineError::syntax_near("DELETE", line));
+            }
+            return Ok(ir::MergeAction::Delete);
+        }
+        if self.tokens[start].is_word("UPDATE") {
+            if kind == ir::MergeClauseKind::NotMatchedByTarget {
+                return Err(EngineError::syntax_near("UPDATE", line));
+            }
+            if start + 1 >= end || !self.tokens[start + 1].is_word("SET") {
+                return Err(EngineError::syntax_near("UPDATE", line));
+            }
+            let assignments = self.parse_merge_assignments(start + 2, end, line)?;
+            return Ok(ir::MergeAction::Update(assignments));
+        }
+        if self.tokens[start].is_word("INSERT") {
+            if kind != ir::MergeClauseKind::NotMatchedByTarget {
+                return Err(EngineError::syntax_near("INSERT", line));
+            }
+            return self.parse_merge_insert(start + 1, end, line);
+        }
+        Err(EngineError::syntax_near("THEN", line))
+    }
+
+    fn parse_merge_assignments(
+        &self,
+        start: usize,
+        end: usize,
+        line: u32,
+    ) -> Result<Vec<ir::Assignment>, EngineError> {
+        let mut assignments = Vec::new();
+        let segments = self.split_top_level_commas(start, end);
+        if segments.is_empty() {
+            return Err(EngineError::syntax_near("SET", line));
+        }
+        for (seg_start, seg_end) in segments {
+            let mut depth = 0_i32;
+            let mut eq_idx = None;
+            let mut compound_op = None;
+            for i in seg_start..seg_end {
+                if self.tokens[i].is_symbol("(") {
+                    depth += 1;
+                } else if self.tokens[i].is_symbol(")") {
+                    depth = (depth - 1).max(0);
+                } else if depth == 0 {
+                    if self.tokens[i].is_symbol("=") {
+                        eq_idx = Some(i);
+                        break;
+                    }
+                    let op = if self.tokens[i].is_symbol("+=") {
+                        Some(ir::BinaryOp::Add)
+                    } else if self.tokens[i].is_symbol("-=") {
+                        Some(ir::BinaryOp::Subtract)
+                    } else if self.tokens[i].is_symbol("*=") {
+                        Some(ir::BinaryOp::Multiply)
+                    } else if self.tokens[i].is_symbol("/=") {
+                        Some(ir::BinaryOp::Divide)
+                    } else {
+                        None
+                    };
+                    if let Some(op) = op {
+                        eq_idx = Some(i);
+                        compound_op = Some(op);
+                        break;
+                    }
+                }
+            }
+            let eq = eq_idx.ok_or_else(|| EngineError::syntax_near("SET", line))?;
+            let lhs_text = self.slice(seg_start, eq).trim();
+            let rhs_text = self.slice(eq + 1, seg_end).trim();
+            if lhs_text.is_empty() || rhs_text.is_empty() {
+                return Err(EngineError::syntax_near("SET", line));
+            }
+            // Strip optional target qualifier (`t.col` -> `col`) and brackets.
+            let target = lhs_text
+                .rsplit('.')
+                .next()
+                .unwrap_or(lhs_text)
+                .trim()
+                .trim_matches(|ch: char| ch == '[' || ch == ']')
+                .to_owned();
+            let rhs_expr = sqlparser_adapter::parse_expression_text(rhs_text, line)?;
+            let value = if let Some(op) = compound_op {
+                let lhs_expr = sqlparser_adapter::parse_expression_text(lhs_text, line)?;
+                ir::Expr::Binary {
+                    op,
+                    left: Box::new(lhs_expr),
+                    right: Box::new(rhs_expr),
+                }
+            } else {
+                rhs_expr
+            };
+            assignments.push(ir::Assignment { target, value });
+        }
+        Ok(assignments)
+    }
+
+    fn parse_merge_insert(
+        &self,
+        start: usize,
+        end: usize,
+        line: u32,
+    ) -> Result<ir::MergeAction, EngineError> {
+        let mut idx = start;
+        let mut columns = Vec::new();
+        if idx < end && self.tokens[idx].is_symbol("(") {
+            let close = self
+                .matching_paren(idx)
+                .filter(|&c| c < end)
+                .ok_or_else(|| EngineError::syntax_near("INSERT", line))?;
+            for (c_start, c_end) in self.split_top_level_commas(idx + 1, close) {
+                let col = self
+                    .slice(c_start, c_end)
+                    .trim()
+                    .trim_matches(|ch: char| ch == '[' || ch == ']')
+                    .to_owned();
+                if col.is_empty() {
+                    return Err(EngineError::syntax_near("INSERT", line));
+                }
+                columns.push(col);
+            }
+            idx = close + 1;
+        }
+        if idx + 1 < end
+            && self.tokens[idx].is_word("DEFAULT")
+            && self.tokens[idx + 1].is_word("VALUES")
+        {
+            return Ok(ir::MergeAction::Insert {
+                columns,
+                values: None,
+            });
+        }
+        if idx >= end || !self.tokens[idx].is_word("VALUES") {
+            return Err(EngineError::syntax_near("INSERT", line));
+        }
+        idx += 1;
+        if idx >= end || !self.tokens[idx].is_symbol("(") {
+            return Err(EngineError::syntax_near("VALUES", line));
+        }
+        let close = self
+            .matching_paren(idx)
+            .filter(|&c| c < end)
+            .ok_or_else(|| EngineError::syntax_near("VALUES", line))?;
+        let mut values = Vec::new();
+        for (v_start, v_end) in self.split_top_level_commas(idx + 1, close) {
+            let text = self.slice(v_start, v_end).trim();
+            if text.eq_ignore_ascii_case("DEFAULT") {
+                values.push(ir::Expr::Identifier("DEFAULT".to_owned()));
+            } else {
+                values.push(sqlparser_adapter::parse_expression_text(text, line)?);
+            }
+        }
+        Ok(ir::MergeAction::Insert {
+            columns,
+            values: Some(values),
+        })
+    }
+
+    fn parse_merge_output(
+        &self,
+        start: usize,
+        end: usize,
+        line: u32,
+    ) -> Result<ParsedMergeOutput, EngineError> {
+        let into_pos = self.top_level_word(start, end, &["INTO"]);
+        let expr_end = into_pos.unwrap_or(end);
+        let output_text = self.slice(start, expr_end).trim();
+        if output_text.is_empty() {
+            return Err(EngineError::syntax_near("OUTPUT", line));
+        }
+        let select_stmt =
+            sqlparser_adapter::parse_statement_text(&format!("SELECT {output_text}"), line)?;
+        let ir::Statement::Select(query) = select_stmt else {
+            return Err(EngineError::syntax_near("OUTPUT", line));
+        };
+        let ir::SetExpr::Select(select) = query.body else {
+            return Err(EngineError::syntax_near("OUTPUT", line));
+        };
+        let mut output_into = None;
+        let mut output_into_columns = Vec::new();
+        if let Some(into_idx) = into_pos {
+            let (target, mut next) = self.parse_merge_table_ref(into_idx + 1, end, line)?;
+            output_into = Some(target);
+            if next < end && self.tokens[next].is_symbol("(") {
+                let close = self
+                    .matching_paren(next)
+                    .filter(|&c| c < end)
+                    .ok_or_else(|| EngineError::syntax_near("INTO", line))?;
+                for (c_start, c_end) in self.split_top_level_commas(next + 1, close) {
+                    let col = self
+                        .slice(c_start, c_end)
+                        .trim()
+                        .trim_matches(|ch: char| ch == '[' || ch == ']')
+                        .to_owned();
+                    output_into_columns.push(col);
+                }
+                next = close + 1;
+            }
+            let _ = next;
+        }
+        Ok(ParsedMergeOutput {
+            items: select.projection,
+            into: output_into,
+            into_columns: output_into_columns,
+        })
+    }
+
+    fn split_top_level_commas(&self, start: usize, end: usize) -> Vec<(usize, usize)> {
+        let mut result = Vec::new();
+        let mut depth = 0_i32;
+        let mut seg_start = start;
+        for i in start..end {
+            if self.tokens[i].is_symbol("(") {
+                depth += 1;
+            } else if self.tokens[i].is_symbol(")") {
+                depth = (depth - 1).max(0);
+            } else if depth == 0 && self.tokens[i].is_symbol(",") {
+                result.push((seg_start, i));
+                seg_start = i + 1;
+            }
+        }
+        if seg_start < end {
+            result.push((seg_start, end));
+        }
+        result
     }
 
     /// Lowers `SELECT * <from clause>` and returns its sources and predicate.
@@ -2950,6 +3399,17 @@ impl Parser<'_> {
         {
             return true;
         }
+        if first == "MERGE" {
+            let previous = self
+                .tokens
+                .get(index.wrapping_sub(1))
+                .and_then(|token| token.word().map(str::to_uppercase));
+            return match word {
+                "UPDATE" | "DELETE" | "INSERT" => previous.as_deref() == Some("THEN"),
+                "SET" => previous.as_deref() == Some("UPDATE"),
+                _ => false,
+            };
+        }
         if first != "ALTER" {
             return false;
         }
@@ -3250,6 +3710,13 @@ fn is_function_call(word: &str, next: Option<&Token>) -> bool {
 }
 
 /// `hh:mm:ss[.fff]`, the form `WAITFOR DELAY` takes.
+#[derive(Default)]
+struct ParsedMergeOutput {
+    items: Vec<ir::SelectItem>,
+    into: Option<String>,
+    into_columns: Vec<String>,
+}
+
 fn parse_waitfor_delay(text: &str) -> Option<std::time::Duration> {
     let mut parts = text.split(':');
     let hours: u64 = parts.next()?.trim().parse().ok()?;
