@@ -700,6 +700,7 @@ pub(crate) fn drop_object(
             ir::DropObject::View => database.remove_view(name),
             ir::DropObject::Procedure | ir::DropObject::Function => database.remove_routine(name),
             ir::DropObject::Trigger => database.remove_trigger(name),
+            ir::DropObject::Sequence => database.remove_sequence(name),
         };
         if !removed && !drop.if_exists {
             return Err(EngineError::new(
@@ -751,6 +752,221 @@ impl ir::DropObject {
             Self::Procedure => "procedure",
             Self::Function => "function",
             Self::Trigger => "trigger",
+            Self::Sequence => "sequence",
         }
     }
+}
+
+/// Creates a new sequence object in `database`.
+pub(crate) fn create_sequence(
+    database: &mut Database,
+    create: &ir::CreateSequence,
+    line: u32,
+) -> Result<(), EngineError> {
+    let (schema, name) = split_object_name(&create.name, line)?;
+    let qualified = format!("{schema}.{name}");
+    if database.sequence(&qualified).is_some() {
+        return Err(EngineError::object_already_exists(&name, line));
+    }
+    let data_type = create.data_type.unwrap_or(noelle_types::SqlType::BigInt);
+    let Some((type_min, type_max)) = super::Sequence::type_bounds(data_type) else {
+        return Err(EngineError::new(
+            11_701,
+            16,
+            1,
+            format!("Sequence object '{qualified}' does not support data type {data_type:?}."),
+            line,
+        ));
+    };
+    let increment = create.increment_by.unwrap_or(1);
+    if increment == 0 {
+        return Err(EngineError::new(
+            11_702,
+            16,
+            1,
+            format!("The increment for sequence object '{qualified}' cannot be zero."),
+            line,
+        ));
+    }
+    let min_value = match create.min_value {
+        Some(Some(value)) => value,
+        Some(None) | None => type_min,
+    };
+    let max_value = match create.max_value {
+        Some(Some(value)) => value,
+        Some(None) | None => type_max,
+    };
+    if min_value < type_min || min_value > type_max {
+        return Err(EngineError::new(
+            11_704,
+            16,
+            1,
+            format!(
+                "The minimum value for sequence object '{qualified}' is out of range for its data type."
+            ),
+            line,
+        ));
+    }
+    if max_value < type_min || max_value > type_max {
+        return Err(EngineError::new(
+            11_705,
+            16,
+            1,
+            format!(
+                "The maximum value for sequence object '{qualified}' is out of range for its data type."
+            ),
+            line,
+        ));
+    }
+    if min_value >= max_value {
+        return Err(EngineError::new(
+            11_703,
+            16,
+            1,
+            format!(
+                "The minimum value for sequence object '{qualified}' must be less than its maximum value."
+            ),
+            line,
+        ));
+    }
+    let start_value =
+        create
+            .start_with
+            .unwrap_or(if increment > 0 { min_value } else { max_value });
+    if start_value < min_value || start_value > max_value {
+        return Err(EngineError::new(
+            11_706,
+            16,
+            1,
+            format!(
+                "The start value for sequence object '{qualified}' must be between the minimum \
+                 and maximum value of the sequence object."
+            ),
+            line,
+        ));
+    }
+    let is_cycling = create.cycle.unwrap_or(false);
+    let is_cached = create.cache.unwrap_or(false);
+    database.insert_sequence(super::Sequence::new(
+        schema,
+        name,
+        data_type,
+        start_value,
+        increment,
+        min_value,
+        max_value,
+        is_cycling,
+        is_cached,
+    ));
+    Ok(())
+}
+
+/// Modifies an existing sequence object in `database`.
+pub(crate) fn alter_sequence(
+    database: &mut Database,
+    alter: &ir::AlterSequence,
+    line: u32,
+) -> Result<(), EngineError> {
+    let Some(existing) = database.sequence(&alter.name).cloned() else {
+        return Err(EngineError::invalid_object(&alter.name, line));
+    };
+    let qualified = existing.qualified_name();
+    let Some((type_min, type_max)) = super::Sequence::type_bounds(existing.data_type) else {
+        return Err(EngineError::new(
+            11_701,
+            16,
+            1,
+            format!("Sequence object '{qualified}' has an unsupported data type."),
+            line,
+        ));
+    };
+    let increment = alter.increment_by.unwrap_or(existing.increment);
+    if increment == 0 {
+        return Err(EngineError::new(
+            11_702,
+            16,
+            1,
+            format!("The increment for sequence object '{qualified}' cannot be zero."),
+            line,
+        ));
+    }
+    let min_value = match alter.min_value {
+        Some(Some(value)) => value,
+        Some(None) => type_min,
+        None => existing.min_value,
+    };
+    let max_value = match alter.max_value {
+        Some(Some(value)) => value,
+        Some(None) => type_max,
+        None => existing.max_value,
+    };
+    if min_value < type_min || min_value > type_max {
+        return Err(EngineError::new(
+            11_704,
+            16,
+            1,
+            format!(
+                "The minimum value for sequence object '{qualified}' is out of range for its data type."
+            ),
+            line,
+        ));
+    }
+    if max_value < type_min || max_value > type_max {
+        return Err(EngineError::new(
+            11_705,
+            16,
+            1,
+            format!(
+                "The maximum value for sequence object '{qualified}' is out of range for its data type."
+            ),
+            line,
+        ));
+    }
+    if min_value >= max_value {
+        return Err(EngineError::new(
+            11_703,
+            16,
+            1,
+            format!(
+                "The minimum value for sequence object '{qualified}' must be less than its maximum value."
+            ),
+            line,
+        ));
+    }
+    let is_cycling = alter.cycle.unwrap_or(existing.is_cycling);
+    let is_cached = alter.cache.unwrap_or(existing.is_cached);
+    let (mut current_value, mut has_started, mut is_exhausted) = existing.runtime_state();
+    if let Some(restart) = alter.restart {
+        let restart_value = restart.unwrap_or(existing.start_value);
+        if restart_value < min_value || restart_value > max_value {
+            return Err(EngineError::new(
+                11_706,
+                16,
+                1,
+                format!(
+                    "The restart value for sequence object '{qualified}' must be between the \
+                     minimum and maximum value of the sequence object."
+                ),
+                line,
+            ));
+        }
+        current_value = restart_value;
+        has_started = false;
+        is_exhausted = false;
+    }
+    database.insert_sequence(super::Sequence::with_runtime(
+        existing.schema,
+        existing.name,
+        existing.data_type,
+        existing.start_value,
+        increment,
+        min_value,
+        max_value,
+        is_cycling,
+        is_cached,
+        current_value,
+        has_started,
+        is_exhausted,
+    ));
+    Ok(())
 }

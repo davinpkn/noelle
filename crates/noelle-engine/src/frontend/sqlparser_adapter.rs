@@ -20,7 +20,7 @@ use sqlparser::parser::Parser;
 use crate::error::EngineError;
 use crate::ir;
 
-use super::spatial;
+use super::{sequence, spatial};
 
 /// Parses one ordinary SQL statement (not a T-SQL procedural construct).
 pub(crate) fn parse_statement_text(sql: &str, line: u32) -> Result<ir::Statement, EngineError> {
@@ -1363,6 +1363,14 @@ fn lower_drop_table(
                 .map(|name| object_name(name, line))
                 .collect::<Result<Vec<_>, _>>()?,
         })),
+        ast::ObjectType::Sequence => Ok(ir::Statement::Drop(ir::Drop {
+            object: ir::DropObject::Sequence,
+            if_exists,
+            names: names
+                .iter()
+                .map(|name| object_name(name, line))
+                .collect::<Result<Vec<_>, _>>()?,
+        })),
         other => unsupported(format!("DROP {other}"), line),
     }
 }
@@ -2149,6 +2157,9 @@ fn lower_function(function: &ast::Function, line: u32) -> Result<ir::Expr, Engin
         if name.eq_ignore_ascii_case(spatial::POINT_FUNCTION) {
             return lower_geography_point(args, line);
         }
+        if name.eq_ignore_ascii_case(sequence::NEXT_VALUE_FUNCTION) {
+            return lower_next_value_for(args, line);
+        }
         // `sqlparser` folds `column.Method(args)`, where `column` is a plain
         // identifier, into a dotted function name.
         if let Some((receiver, method)) = split_geography_method(&name) {
@@ -2215,6 +2226,19 @@ fn lower_geography_point(args: Vec<ir::Expr>, line: u32) -> Result<ir::Expr, Eng
         lon: Box::new(lon),
         srid: Box::new(srid),
     })
+}
+
+/// Lowers the rewritten `NEXT VALUE FOR [schema.]name` call.
+fn lower_next_value_for(args: Vec<ir::Expr>, line: u32) -> Result<ir::Expr, EngineError> {
+    let [ir::Expr::Literal(SqlValue::String(name))] = <[ir::Expr; 1]>::try_from(args)
+        .map_err(|_| EngineError::syntax("NEXT VALUE FOR requires a sequence name", line))?
+    else {
+        return Err(EngineError::syntax(
+            "NEXT VALUE FOR requires a sequence name",
+            line,
+        ));
+    };
+    Ok(ir::Expr::NextValueFor(name))
 }
 
 /// Lowers `root.Method(args)`, the shape `sqlparser` produces when the

@@ -240,12 +240,6 @@ impl<'a> Ctx<'a> {
         next
     }
 
-    fn with_variables(&self, variables: Rc<HashMap<String, SqlValue>>) -> Self {
-        let mut next = self.clone();
-        next.variables = Some(variables);
-        next
-    }
-
     fn with_windows(&self, windows: Rc<Windows>) -> Self {
         let mut next = self.clone();
         next.windows = Some(windows);
@@ -304,6 +298,70 @@ pub(crate) fn execute(
     query: &Query,
 ) -> Result<Relation, EngineError> {
     QueryExecutor::new(database).execute_query(&Ctx::root(session), query)
+}
+
+/// SQL Server's nesting limit for procedures, functions, triggers and views.
+const MAX_FUNCTION_NESTING: usize = 32;
+
+/// Control flow inside a scalar user-defined function body.
+enum ScalarFlow {
+    Normal,
+    Break,
+    Continue,
+    Return(SqlValue),
+}
+
+/// Evaluates a scalar user-defined function with pre-evaluated arguments.
+///
+/// The function runs in an isolated [`Session::function_session`] so it cannot
+/// see or mutate the caller's variables, temp tables, table variables, or base
+/// tables, and recursive / nested calls are bounded at [`MAX_FUNCTION_NESTING`].
+pub(crate) fn eval_scalar_function(
+    session: &Session,
+    database: &Database,
+    routine: &crate::catalog::Routine,
+    evaluated_args: &[SqlValue],
+) -> Result<SqlValue, EngineError> {
+    if session.function_depth >= MAX_FUNCTION_NESTING {
+        return Err(EngineError::new(
+            217,
+            16,
+            1,
+            "Maximum stored procedure, function, trigger, or view nesting level exceeded (limit 32).",
+            1,
+        ));
+    }
+    if evaluated_args.len() > routine.parameters.len() {
+        return Err(EngineError::new(
+            174,
+            15,
+            1,
+            "The function requires more arguments than were supplied.",
+            1,
+        ));
+    }
+    let mut local = Box::new(session.function_session());
+    local.function_depth = session.function_depth + 1;
+    let executor = QueryExecutor::new(database);
+    for (index, parameter) in routine.parameters.iter().enumerate() {
+        let value = match evaluated_args.get(index) {
+            Some(value) => value.clone(),
+            None => match parameter.default.as_ref() {
+                Some(expr) => executor.eval(&Ctx::root(&local), expr)?,
+                None => SqlValue::Null,
+            },
+        };
+        local.declare_variable_type(&parameter.name, parameter.data_type);
+        local.set_variable(&normalize(&parameter.name), value);
+    }
+    let value = match executor.execute_scalar_block(&mut local, &routine.body)? {
+        ScalarFlow::Return(value) => value,
+        ScalarFlow::Normal | ScalarFlow::Break | ScalarFlow::Continue => SqlValue::Null,
+    };
+    match routine.returns {
+        Some(data_type) => Ok(truncate_cast(coerce(value, data_type)?, data_type)),
+        None => Ok(value),
+    }
 }
 
 /// Evaluates a scalar expression with no row in scope. Procedural statements
@@ -2843,6 +2901,13 @@ impl<'a> QueryExecutor<'a> {
                 let srid = self.eval(ctx, srid)?;
                 geography_point(lat, lon, srid)
             }
+            Expr::NextValueFor(name) => {
+                let sequence = self
+                    .database
+                    .sequence(name)
+                    .ok_or_else(|| EngineError::invalid_object(name, 1))?;
+                sequence.next_value(1)
+            }
             Expr::MethodCall {
                 receiver,
                 name,
@@ -3335,6 +3400,24 @@ impl<'a> QueryExecutor<'a> {
     }
 
     fn eval_function(
+        &self,
+        ctx: &Ctx<'_>,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<SqlValue, EngineError> {
+        // Dispatch scalar UDFs before entering the large built-in match so
+        // deep recursive UDF calls (up to 32 levels) keep a small stack frame
+        // even in unoptimized debug builds.
+        if let Some(routine) = self.database.routine(name)
+            && routine.kind == crate::catalog::RoutineKind::ScalarFunction
+        {
+            return self.call_scalar_function(ctx, routine, args);
+        }
+        self.eval_builtin_function(ctx, name, args)
+    }
+
+    #[inline(never)]
+    fn eval_builtin_function(
         &self,
         ctx: &Ctx<'_>,
         name: &str,
@@ -3971,6 +4054,7 @@ impl<'a> QueryExecutor<'a> {
                 .map_or(SqlValue::Null, |error| {
                     SqlValue::Int(i32::try_from(error.line).unwrap_or(i32::MAX))
                 })),
+            "XACT_STATE" => Ok(SqlValue::SmallInt(ctx.session.xact_state())),
             other => match self.database.routine(other) {
                 Some(routine) if routine.kind == crate::catalog::RoutineKind::ScalarFunction => {
                     self.call_scalar_function(ctx, routine, args)
@@ -3980,66 +4064,146 @@ impl<'a> QueryExecutor<'a> {
         }
     }
 
-    /// A scalar function whose body is one `RETURN <expr>`: the shape helper
-    /// functions such as `dbo.helper_now()` have. Anything larger needs the
-    /// procedural interpreter, which a query expression cannot reach.
+    /// Evaluates a scalar user-defined function (single- or multi-statement).
     fn call_scalar_function(
         &self,
         ctx: &Ctx<'_>,
         routine: &crate::catalog::Routine,
         args: &[Expr],
     ) -> Result<SqlValue, EngineError> {
-        let returned = match routine.body.as_slice() {
-            [crate::ir::Statement::Return(Some(expr))] => expr,
-            [crate::ir::Statement::Block(block)] => match block.as_slice() {
-                [crate::ir::Statement::Return(Some(expr))] => expr,
-                _ => {
-                    return Err(EngineError::unsupported(
-                        format!(
-                            "scalar function {} with this body",
-                            routine.qualified_name()
-                        ),
-                        1,
-                    ));
-                }
-            },
-            _ => {
-                return Err(EngineError::unsupported(
-                    format!(
-                        "scalar function {} with this body",
-                        routine.qualified_name()
-                    ),
-                    1,
-                ));
+        let mut evaluated = Vec::with_capacity(args.len());
+        for argument in args {
+            evaluated.push(self.eval(ctx, argument)?);
+        }
+        eval_scalar_function(ctx.session, self.database, routine, &evaluated)
+    }
+
+    fn execute_scalar_block(
+        &self,
+        session: &mut Session,
+        statements: &[crate::ir::Statement],
+    ) -> Result<ScalarFlow, EngineError> {
+        for statement in statements {
+            let flow = self.execute_scalar_statement(session, statement)?;
+            if !matches!(flow, ScalarFlow::Normal) {
+                return Ok(flow);
             }
-        };
-        if args.len() > routine.parameters.len() {
-            return Err(EngineError::new(
-                174,
-                15,
-                1,
-                "The function requires more arguments than were supplied.",
-                1,
-            ));
         }
-        let mut variables = HashMap::new();
-        for (index, parameter) in routine.parameters.iter().enumerate() {
-            let value = match args.get(index) {
-                Some(argument) => self.eval(ctx, argument)?,
-                None => match parameter.default.as_ref() {
-                    // A parameter default is a constant in every helper this
-                    // supports; anything else stays NULL rather than guessing.
-                    Some(Expr::Literal(value)) => value.clone(),
-                    _ => SqlValue::Null,
-                },
-            };
-            variables.insert(normalize(&parameter.name), value);
+        Ok(ScalarFlow::Normal)
+    }
+
+    fn execute_scalar_statement(
+        &self,
+        session: &mut Session,
+        statement: &crate::ir::Statement,
+    ) -> Result<ScalarFlow, EngineError> {
+        use crate::ir::Statement;
+        if crate::activity::is_cancelled(session.id) {
+            return Err(EngineError::cancelled());
         }
-        let value = self.eval(&ctx.with_variables(Rc::new(variables)), returned)?;
-        // SQL Server converts the returned expression to the declared type.
-        match routine.returns {
-            Some(data_type) => coerce(value, data_type),
-            None => Ok(value),
+        match statement {
+            Statement::NoOp => Ok(ScalarFlow::Normal),
+            Statement::Block(statements) => self.execute_scalar_block(session, statements),
+            Statement::Declare { declarations } => {
+                for declaration in declarations {
+                    let value = match &declaration.initial {
+                        Some(expr) => self.eval(&Ctx::root(session), expr)?,
+                        None => SqlValue::Null,
+                    };
+                    let name = normalize(&declaration.name);
+                    session.declare_variable_type(&name, declaration.data_type);
+                    session.set_variable(&name, value);
+                }
+                Ok(ScalarFlow::Normal)
+            }
+            Statement::SetVariable { name, value } => {
+                let evaluated = self.eval(&Ctx::root(session), value)?;
+                session.set_variable(name, evaluated);
+                Ok(ScalarFlow::Normal)
+            }
+            Statement::SelectAssign(assign) => {
+                let relation = self.execute_query(&Ctx::root(session), &assign.query)?;
+                for row in &relation.rows {
+                    for (target, value) in assign.targets.iter().zip(row.iter()) {
+                        session.set_variable(target, value.clone());
+                    }
+                }
+                session.row_count = u64::try_from(relation.rows.len()).unwrap_or(0);
+                Ok(ScalarFlow::Normal)
+            }
+            Statement::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let take_then = self
+                    .eval(&Ctx::root(session), condition)?
+                    .as_sql_bool()
+                    .unwrap_or(false);
+                let branch = if take_then { then_branch } else { else_branch };
+                self.execute_scalar_block(session, branch)
+            }
+            Statement::While { condition, body } => {
+                loop {
+                    if crate::activity::is_cancelled(session.id) {
+                        return Err(EngineError::cancelled());
+                    }
+                    let keep_going = self
+                        .eval(&Ctx::root(session), condition)?
+                        .as_sql_bool()
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                    match self.execute_scalar_block(session, body)? {
+                        ScalarFlow::Normal | ScalarFlow::Continue => {}
+                        ScalarFlow::Break => break,
+                        ScalarFlow::Return(value) => return Ok(ScalarFlow::Return(value)),
+                    }
+                }
+                Ok(ScalarFlow::Normal)
+            }
+            Statement::Break => Ok(ScalarFlow::Break),
+            Statement::Continue => Ok(ScalarFlow::Continue),
+            Statement::Return(expr) => {
+                let value = match expr {
+                    Some(expr) => self.eval(&Ctx::root(session), expr)?,
+                    None => SqlValue::Null,
+                };
+                Ok(ScalarFlow::Return(value))
+            }
+            Statement::Insert(_) => Err(EngineError::invalid_function_operator("INSERT", 1)),
+            Statement::Update(_) => Err(EngineError::invalid_function_operator("UPDATE", 1)),
+            Statement::Delete(_) => Err(EngineError::invalid_function_operator("DELETE", 1)),
+            Statement::Truncate(_) => Err(EngineError::invalid_function_operator("TRUNCATE", 1)),
+            Statement::BeginTransaction
+            | Statement::CommitTransaction
+            | Statement::RollbackTransaction
+            | Statement::RollbackSavepoint(_)
+            | Statement::SaveTransaction(_) => {
+                Err(EngineError::invalid_function_operator("TRANSACTION", 1))
+            }
+            Statement::Exec(_) | Statement::ExecDynamic { .. } => {
+                Err(EngineError::invalid_function_operator("EXEC", 1))
+            }
+            Statement::CreateTable(_)
+            | Statement::DropTable { .. }
+            | Statement::AlterTable(_)
+            | Statement::CreateView(_)
+            | Statement::CreateIndex(_)
+            | Statement::DropIndex(_)
+            | Statement::CreateProcedure(_)
+            | Statement::AlterProcedure(_)
+            | Statement::CreateFunction(_)
+            | Statement::CreateTrigger(_)
+            | Statement::AlterTrigger(_)
+            | Statement::CreateSequence(_)
+            | Statement::AlterSequence(_)
+            | Statement::Drop(_) => Err(EngineError::invalid_function_operator("DDL", 1)),
+            other => Err(EngineError::invalid_function_operator(
+                &format!("{other:?}"),
+                1,
+            )),
         }
     }
 
@@ -4410,7 +4574,7 @@ impl<'a> QueryExecutor<'a> {
                         .unwrap_or(SqlType::Int),
                     "ERROR_NUMBER" | "ERROR_SEVERITY" | "ERROR_STATE" | "ERROR_LINE" | "DB_ID"
                     | "OBJECT_ID" => SqlType::Int,
-                    "COL_LENGTH" => SqlType::SmallInt,
+                    "COL_LENGTH" | "XACT_STATE" => SqlType::SmallInt,
                     "ERROR_MESSAGE" => SqlType::NVarChar { length: 4000 },
                     "SCHEMA_NAME" | "DB_NAME" | "USER_NAME" | "SUSER_SNAME" | "HOST_NAME" => {
                         SqlType::NVarChar { length: 128 }
@@ -4425,6 +4589,10 @@ impl<'a> QueryExecutor<'a> {
             },
             Expr::Cast { data_type, .. } => *data_type,
             Expr::GeographyPoint { .. } => SqlType::Geography,
+            Expr::NextValueFor(name) => self
+                .database
+                .sequence(name)
+                .map_or(SqlType::BigInt, |sequence| sequence.data_type),
             Expr::MethodCall { name, .. } => match name.to_uppercase().as_str() {
                 "STDISTANCE" => SqlType::Float,
                 other => return Err(EngineError::unsupported(format!("method {other}()"), 1)),
@@ -4914,7 +5082,7 @@ fn aggregate_sum_or_avg(
 
 fn contains_aggregate(expr: &Expr) -> bool {
     match expr {
-        Expr::Identity { .. } => false,
+        Expr::Identity { .. } | Expr::NextValueFor(_) => false,
         Expr::Cast { expr, .. } | Expr::TryCast { expr, .. } | Expr::Convert { expr, .. } => {
             contains_aggregate(expr)
         }
@@ -5380,7 +5548,8 @@ fn collect_column_names(expr: &Expr, out: &mut Vec<String>) {
         | Expr::Star
         | Expr::QualifiedWildcard(_)
         | Expr::Subquery(_)
-        | Expr::Exists { .. } => {}
+        | Expr::Exists { .. }
+        | Expr::NextValueFor(_) => {}
     }
 }
 
@@ -6159,7 +6328,10 @@ fn join_side(expr: &Expr, left: &Relation, right: &Relation) -> Side {
                 .chain(else_result.iter().map(|part| join_side(part, left, right))),
         ),
         // Subqueries can read coroutine state this classification cannot see.
-        Expr::InSubquery { .. } | Expr::Subquery(_) | Expr::Exists { .. } => Side::Unknown,
+        Expr::InSubquery { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::NextValueFor(_) => Side::Unknown,
     }
 }
 
@@ -6171,6 +6343,7 @@ fn resolves_over(expr: &Expr, relations: &[&Relation]) -> bool {
         | Expr::Variable(_)
         | Expr::Global(_)
         | Expr::Identity { .. }
+        | Expr::NextValueFor(_)
         | Expr::Star
         | Expr::QualifiedWildcard(_) => true,
         Expr::Identifier(name) => {
@@ -6293,7 +6466,7 @@ fn count_qualified(relation: &Relation, qualifier: &str, name: &str) -> usize {
 
 fn contains_collate(expr: &Expr) -> bool {
     match expr {
-        Expr::Identity { .. } => false,
+        Expr::Identity { .. } | Expr::NextValueFor(_) => false,
         Expr::Collate { .. } => true,
         Expr::Unary { expr, .. }
         | Expr::Cast { expr, .. }

@@ -12,6 +12,7 @@
 mod hints;
 mod nested_join;
 mod procedural;
+mod sequence;
 mod spatial;
 mod sqlparser_adapter;
 mod text;
@@ -24,8 +25,8 @@ use crate::ir;
 /// A `GO` boundary becomes [`ir::Statement::BatchSeparator`]; it is not a
 /// statement, but it tells the executor to reset batch-local state.
 pub fn parse_batch(source: &str) -> Result<Vec<ir::Statement>, EngineError> {
-    procedural::parse_batch(&hints::strip_hints(&spatial::rewrite_geography_points(
-        source,
+    procedural::parse_batch(&hints::strip_hints(&sequence::rewrite_next_value_for(
+        &spatial::rewrite_geography_points(source),
     )))
 }
 
