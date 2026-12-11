@@ -149,15 +149,18 @@ fn exec_return_variable_is_retained() {
 
 #[test]
 fn unsupported_construct_is_51000() {
-    let error =
-        parse_batch("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1")
-            .unwrap_err();
-    assert_eq!(error.number, 51_000);
-    assert!(error.message.contains("MERGE"), "{}", error.message);
-
     let error = parse_batch("SELECT 1 FROM t FOR XML RAW").unwrap_err();
     assert_eq!(error.number, 51_000);
     assert!(error.message.contains("FOR XML"), "{}", error.message);
+
+    // `MERGE` is supported now.
+    let statements =
+        parse_batch("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1")
+            .expect("MERGE parses");
+    assert!(
+        matches!(&statements[0], Statement::Merge(merge) if merge.target == "t"),
+        "{statements:#?}"
+    );
 
     // `SELECT @variable = …` is supported now: it is its own statement, not a
     // projection comparing the variable.

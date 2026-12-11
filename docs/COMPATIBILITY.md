@@ -30,7 +30,7 @@ the first suites), **no** (out of scope).
 | `SELECT` expression list, aliases, arithmetic, comparison, `AND`/`OR`/`NOT`, `IS NULL`, `BETWEEN`, `IN (list)`, `LIKE`, `CASE`, scalar subqueries, `EXISTS` | now | |
 | `expr [NOT] IN (SELECT …)`, `SELECT @var = expr [, …]` | now | assignment reports no result set and keeps the last row's value |
 | `sys.tables`, `sys.columns`, `sys.types`, `sys.views`, `sys.schemas`, `sys.indexes`, `sys.identity_columns`, `sys.default_constraints`, `sys.foreign_keys`, `sys.foreign_key_columns`, `sys.sequences`, `sys.extended_properties`, `sys.dm_exec_requests`, `sys.dm_exec_sessions`, `sys.dm_exec_procedure_stats`, `sys.dm_exec_sql_text`, `sys.database_files`, `INFORMATION_SCHEMA.TABLES`, `INFORMATION_SCHEMA.COLUMNS` | now | generated from the catalog; limited column sets. `OBJECT_ID`/`OBJECT_NAME` use the same synthetic ids; the DMVs report live sessions, active `WAITFOR`s, lock waits, the running batch through `sql_handle` and completed procedure executions |
-| `SET <option> ON/OFF`, `SET @var = expr`, `SET IDENTITY_INSERT <table> ON/OFF`, `SET CONTEXT_INFO`, `SET TRANSACTION ISOLATION LEVEL`, `SET LOCK_TIMEOUT` | now | `READ UNCOMMITTED` skips lock waits, `REPEATABLE READ`/`SERIALIZABLE` hold shared locks to the end of the transaction, `SNAPSHOT` behaves like `READ COMMITTED`; a lock wait longer than `LOCK_TIMEOUT` is Msg 1222. `CONTEXT_INFO()` round-trips the value |
+| `SET <option> ON/OFF`, `SET @var = expr`, `SET IDENTITY_INSERT <table> ON/OFF`, `SET CONTEXT_INFO`, `SET TRANSACTION ISOLATION LEVEL`, `SET LOCK_TIMEOUT` | now | `READ UNCOMMITTED` skips lock waits, `REPEATABLE READ`/`SERIALIZABLE` hold shared locks to the end of the transaction, `SNAPSHOT` (when `ALLOW_SNAPSHOT_ISOLATION` is `ON`; else Msg 3952) and `READ COMMITTED` with `READ_COMMITTED_SNAPSHOT ON` read consistent versioned snapshots without blocking on writers, and `SNAPSHOT` update/delete conflicts raise Msg 3960; a lock wait longer than `LOCK_TIMEOUT` is Msg 1222. `CONTEXT_INFO()` round-trips the value |
 | `DECLARE @var <type> [= expr]` | now | comma-separated variables are parsed |
 | `PRINT`, `RAISERROR` (severity ≤ 10 → `INFO`, else 50000) | now | argument substitution not implemented |
 | `USE <db>` | now | validates against the catalog |
@@ -59,11 +59,12 @@ the first suites), **no** (out of scope).
 | `PIVOT` and `UNPIVOT` | now | `source PIVOT (agg FOR column IN (…)) [AS alias]`: the pivot column's values become columns, the other projected columns are the grouping key; `SUM`, `AVG`, `COUNT`, `COUNT_BIG`, `MIN` and `MAX`. `source UNPIVOT (value FOR name IN (…)) [AS alias]` turns listed columns into rows and skips `NULL` values |
 | `FOR JSON PATH` | now | `INCLUDE_NULL_VALUES`, `WITHOUT_ARRAY_WRAPPER` and `ROOT`; `AUTO` serialises the same flat rows |
 | `FOR XML PATH`, `.nodes('/path')` and `.value(path, type)` | now | `PATH('')` concatenates rows; `PATH` ignores `ELEMENTS`, as SQL Server does; `ROOT`, `TYPE`, `BINARY BASE64`, `RAW`, `AUTO` and `EXPLICIT` report 51000. `value()` accepts `.`, child names (`c[1]`, `name`), `text()` and `(path/text())[1]`; `.query('.')` is the node itself |
-| `BACKUP DATABASE … TO DISK`, `RESTORE DATABASE … FROM DISK`, `DROP DATABASE`, `ALTER DATABASE … SET SINGLE_USER` | now | the backup is an in-memory catalog snapshot keyed by the path, so no file is written; `MOVE` clauses are accepted and ignored |
+| `MERGE [TOP (n)] [INTO] <target> USING <source> ON <cond>` | now | `WHEN MATCHED` (`UPDATE`/`DELETE`), `WHEN NOT MATCHED [BY TARGET]` (`INSERT`), `WHEN NOT MATCHED BY SOURCE` (`UPDATE`/`DELETE`), `WITH` CTEs, `OUTPUT $action, inserted.*, deleted.* [INTO …]`, constraints, identity, triggers, rollback, and Msg 8672 when a target row is matched more than once for update/delete |
+| `BACKUP DATABASE … TO DISK`, `RESTORE DATABASE … FROM DISK`, `DROP DATABASE`, `ALTER DATABASE … SET SINGLE_USER / ALLOW_SNAPSHOT_ISOLATION / READ_COMMITTED_SNAPSHOT` | now | the backup is an in-memory catalog snapshot keyed by the path, so no file is written; `MOVE` clauses are accepted and ignored; `ALLOW_SNAPSHOT_ISOLATION` and `READ_COMMITTED_SNAPSHOT` toggle row-versioned snapshot reads |
 | `KILL <spid>` | now | ends the target session's `WAITFOR` and releases its transaction locks |
 | `UPDATE STATISTICS` | now | accepted and ignored: there is no optimiser |
 | `CREATE SEQUENCE` / `ALTER SEQUENCE` / `DROP SEQUENCE [IF EXISTS]`, `NEXT VALUE FOR` | now | integer types (`tinyint`, `smallint`, `int`, `bigint`), `START WITH`, `INCREMENT BY`, `MINVALUE`/`MAXVALUE`/`NO MINVALUE`/`NO MAXVALUE`, `CYCLE`/`NO CYCLE`, `RESTART [WITH n]`, `DEFAULT (NEXT VALUE FOR …)`, `sys.sequences`; non-cycling overflow reports Msg 11728 |
-| `MERGE`, synonyms, full-text | no | absent from typical corpora |
+| Synonyms, full-text | no | absent from typical corpora |
 
 ### Schema-load gaps in a full external export
 
@@ -191,8 +192,12 @@ and the TDS version stay `16.0.1000.6`.
    precision above 38 reduces the scale); a rust_decimal value cannot carry
    more than 28 fractional digits, so a scale above 28 is reported but the
    value stops at 28.
-2. `SNAPSHOT` isolation and `READ_COMMITTED_SNAPSHOT` are not modelled; a
-   `SNAPSHOT` session behaves like `READ COMMITTED`.
+2. `SNAPSHOT` and `READ_COMMITTED_SNAPSHOT` reads clone the committed catalog,
+   so a snapshot costs memory proportional to the database; `SNAPSHOT` starts
+   its view at `BEGIN TRANSACTION` and `READ COMMITTED` with
+   `READ_COMMITTED_SNAPSHOT ON` takes a statement-start view, both without
+   blocking writers. A `SNAPSHOT` update or delete of a row changed after the
+   snapshot started reports Msg 3960.
 3. Constraint errors name the constraint, table and column; `CHECK`
    constraints evaluate on `INSERT`, `UPDATE`, and `ALTER TABLE … WITH CHECK`
    (SQL `NULL`/`UNKNOWN` passes; `FALSE` reports 547).

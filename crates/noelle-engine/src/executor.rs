@@ -27,8 +27,8 @@ use crate::frontend;
 use crate::ir;
 use crate::relational;
 use ir::{
-    BinaryOp, Delete, Expr, Insert, InsertSource, Query, SelectItem, Statement, TableFactor,
-    Truncate, UnaryOp, Update,
+    BinaryOp, Delete, Expr, Insert, InsertSource, Merge, MergeAction, MergeClauseKind, Query,
+    SelectItem, Statement, TableFactor, Truncate, UnaryOp, Update,
 };
 
 static NEXT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -40,6 +40,44 @@ struct Savepoint {
     database: String,
     snapshot: Database,
     touched: crate::catalog::Touched,
+}
+
+/// The committed snapshot captured for a `SNAPSHOT` isolation transaction.
+#[derive(Debug, Clone)]
+struct TxSnapshot {
+    seq: u64,
+    database_name: String,
+    database: Database,
+}
+
+/// Committed state shared across sessions for `SNAPSHOT` and
+/// `READ_COMMITTED_SNAPSHOT` isolation.
+#[derive(Debug)]
+struct CommittedState {
+    seq: u64,
+    catalog: Catalog,
+    /// `(normalized_db, table_key, row_key)` -> last `commit_seq` that modified
+    /// or deleted the row. Unkeyed tables use `""` as `row_key`.
+    row_versions: HashMap<(String, String, String), u64>,
+}
+
+/// Restores `session.reading_snapshot` when dropped.
+struct ReadingSnapshotGuard<'a> {
+    session: &'a Session,
+    previous: bool,
+}
+
+impl<'a> ReadingSnapshotGuard<'a> {
+    fn enter(session: &'a Session, active: bool) -> Self {
+        let previous = session.reading_snapshot.replace(active);
+        Self { session, previous }
+    }
+}
+
+impl Drop for ReadingSnapshotGuard<'_> {
+    fn drop(&mut self) {
+        self.session.reading_snapshot.set(self.previous);
+    }
 }
 
 /// Rows `ON DELETE CASCADE` removed, paired with the table they came from.
@@ -137,6 +175,10 @@ pub struct Session {
     /// Declared types of the variables in each scope: the batch first, then
     /// one map per procedure or trigger frame, parallel to `procedure_scopes`.
     variable_types: Vec<HashMap<String, SqlType>>,
+    /// Transaction-start committed snapshot for `SNAPSHOT` isolation.
+    tx_snapshot: Option<TxSnapshot>,
+    /// True while evaluating a read under `SNAPSHOT` or `READ_COMMITTED_SNAPSHOT`.
+    reading_snapshot: std::cell::Cell<bool>,
 }
 
 impl Session {
@@ -179,6 +221,8 @@ impl Session {
             session_context: HashMap::new(),
             variable_types: vec![HashMap::new()],
             active_triggers: Vec::new(),
+            tx_snapshot: None,
+            reading_snapshot: std::cell::Cell::new(false),
         }
     }
 
@@ -225,6 +269,8 @@ impl Session {
             session_context: self.session_context.clone(),
             variable_types: vec![HashMap::new()],
             active_triggers: Vec::new(),
+            tx_snapshot: self.tx_snapshot.clone(),
+            reading_snapshot: std::cell::Cell::new(self.reading_snapshot.get()),
         }
     }
 
@@ -243,6 +289,13 @@ impl Session {
     #[must_use]
     pub(crate) fn reads_uncommitted(&self) -> bool {
         self.isolation_level() == 1
+    }
+
+    /// Whether the current read is evaluating against a versioned snapshot
+    /// (`SNAPSHOT` or `READ_COMMITTED_SNAPSHOT`), so row locks are skipped.
+    #[must_use]
+    pub(crate) fn is_reading_snapshot(&self) -> bool {
+        self.reading_snapshot.get()
     }
 
     /// `SET LOCK_TIMEOUT`, `None` for the default of waiting indefinitely.
@@ -624,6 +677,10 @@ pub struct Cursor {
 #[derive(Debug)]
 pub struct Engine {
     catalog: RwLock<Catalog>,
+    /// Committed catalog and row commit versions for `SNAPSHOT` and
+    /// `READ_COMMITTED_SNAPSHOT`. Always acquired *after* `catalog` when both
+    /// locks are held.
+    committed: RwLock<CommittedState>,
     /// `BACKUP DATABASE` snapshots, keyed by the normalized DISK path.
     backups: RwLock<HashMap<String, Database>>,
     /// Locks held by statements and open transactions.
@@ -650,12 +707,29 @@ impl Engine {
 
     #[must_use]
     pub fn with_catalog(catalog: Catalog) -> Self {
+        let committed = CommittedState {
+            seq: 1,
+            catalog: catalog.clone(),
+            row_versions: HashMap::new(),
+        };
         Self {
             catalog: RwLock::new(catalog),
+            committed: RwLock::new(committed),
             backups: RwLock::new(HashMap::new()),
             locks: Arc::new(LockManager::new()),
             parsed: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Ensures `name` exists in both the live and committed catalogs.
+    pub fn ensure_database(&self, name: &str) {
+        let mut catalog = self.catalog.write().unwrap_or_else(PoisonError::into_inner);
+        let mut committed = self
+            .committed
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        catalog.ensure_database(name);
+        committed.catalog.ensure_database(name);
     }
 
     /// Executes a schema script inside one existing database.
@@ -687,6 +761,187 @@ impl Engine {
         }
         session.transaction_count = session.transaction_count.saturating_add(1);
         session.deadlock_victim = false;
+        if session.transaction_count == 1 && session.isolation_level() == 5 {
+            self.capture_tx_snapshot(session);
+        }
+    }
+
+    /// Captures the transaction-start committed snapshot for `SNAPSHOT`
+    /// isolation when the current database allows it.
+    fn capture_tx_snapshot(&self, session: &mut Session) {
+        let committed = self
+            .committed
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(database) = committed.catalog.database(&session.database)
+            && database.allow_snapshot_isolation
+        {
+            session.tx_snapshot = Some(TxSnapshot {
+                seq: committed.seq,
+                database_name: normalize(&session.database),
+                database: database.clone(),
+            });
+        }
+    }
+
+    /// Applies `session.touched` to the committed catalog, advancing the
+    /// commit sequence and recording per-row commit versions.
+    fn commit_touched(&self, session: &mut Session) {
+        let touched = std::mem::take(&mut session.touched);
+        if touched.is_empty() {
+            return;
+        }
+        let live = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
+        let mut committed = self
+            .committed
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        committed.seq = committed.seq.saturating_add(1);
+        let seq = committed.seq;
+        let CommittedState {
+            catalog,
+            row_versions,
+            ..
+        } = &mut *committed;
+        catalog.apply_touched(&live, &touched, seq, row_versions);
+    }
+
+    /// Runs a read-only closure against either the versioned snapshot database
+    /// (`SNAPSHOT` / `READ_COMMITTED_SNAPSHOT`) or the live catalog.
+    fn with_read_database<T>(
+        &self,
+        session: &Session,
+        f: impl FnOnce(&Session, &Database) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        let isolation = session.isolation_level();
+        if isolation == 5 {
+            let committed = self
+                .committed
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            let committed_db = committed
+                .catalog
+                .database(&session.database)
+                .ok_or_else(|| EngineError::unknown_database(&session.database, 1))?;
+            if committed_db.allow_snapshot_isolation {
+                let mut db = if session.transaction_count > 0
+                    && let Some(tx_snap) = &session.tx_snapshot
+                    && tx_snap.database_name == normalize(&session.database)
+                {
+                    tx_snap.database.clone()
+                } else {
+                    committed_db.clone()
+                };
+                drop(committed);
+                if !session.touched.is_empty()
+                    && let Some(live_db) = self.catalog().database(&session.database)
+                {
+                    db.apply_touched_overlay(live_db, &session.touched);
+                }
+                let _guard = ReadingSnapshotGuard::enter(session, true);
+                return f(session, &db);
+            }
+            drop(committed);
+        } else if isolation == 2 {
+            let committed = self
+                .committed
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(committed_db) = committed.catalog.database(&session.database)
+                && committed_db.read_committed_snapshot
+            {
+                let mut db = committed_db.clone();
+                drop(committed);
+                if !session.touched.is_empty()
+                    && let Some(live_db) = self.catalog().database(&session.database)
+                {
+                    db.apply_touched_overlay(live_db, &session.touched);
+                }
+                let _guard = ReadingSnapshotGuard::enter(session, true);
+                return f(session, &db);
+            }
+            drop(committed);
+        }
+        let catalog = self.catalog();
+        let database = catalog
+            .database(&session.database)
+            .ok_or_else(|| EngineError::unknown_database(&session.database, 1))?;
+        f(session, database)
+    }
+
+    /// Returns the snapshot database (with `session.touched` overlaid) and its
+    /// sequence number when `session` is inside an active `SNAPSHOT`
+    /// transaction on a database with `ALLOW_SNAPSHOT_ISOLATION ON`.
+    fn snapshot_view_for_write(&self, session: &Session) -> Option<(u64, Database)> {
+        if session.isolation_level() != 5 || session.transaction_count == 0 {
+            return None;
+        }
+        let tx_snap = session.tx_snapshot.as_ref()?;
+        if tx_snap.database_name != normalize(&session.database) {
+            return None;
+        }
+        let mut db = tx_snap.database.clone();
+        if !session.touched.is_empty()
+            && let Some(live_db) = self.catalog().database(&session.database)
+        {
+            db.apply_touched_overlay(live_db, &session.touched);
+        }
+        Some((tx_snap.seq, db))
+    }
+
+    /// Checks whether any row in `rows` (to be updated or deleted under
+    /// `SNAPSHOT` isolation) was committed by another transaction after this
+    /// transaction's snapshot started. Raises Msg **3960** on conflict.
+    fn check_snapshot_write_conflict(
+        &self,
+        session: &Session,
+        table: &Table,
+        rows: &[Vec<SqlValue>],
+    ) -> Result<(), EngineError> {
+        if session.isolation_level() != 5 || session.transaction_count == 0 || rows.is_empty() {
+            return Ok(());
+        }
+        let Some(tx_snap) = &session.tx_snapshot else {
+            return Ok(());
+        };
+        if tx_snap.database_name != normalize(&session.database) {
+            return Ok(());
+        }
+        let db_norm = normalize(&session.database);
+        let table_key = table.qualified_name().to_lowercase();
+        let committed = self
+            .committed
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        // A table-level commit (DDL or unkeyed write) conflicts with any row.
+        if committed
+            .row_versions
+            .get(&(db_norm.clone(), table_key.clone(), String::new()))
+            .is_some_and(|&ver| ver > tx_snap.seq)
+        {
+            return Err(EngineError::snapshot_update_conflict(
+                &table.qualified_name(),
+                &session.database,
+                1,
+            ));
+        }
+        if let Some(indices) = primary_key_positions(table) {
+            for row in rows {
+                let row_key = row_lock_key(row, &indices);
+                if committed
+                    .row_versions
+                    .get(&(db_norm.clone(), table_key.clone(), row_key))
+                    .is_some_and(|&ver| ver > tx_snap.seq)
+                {
+                    return Err(EngineError::snapshot_update_conflict(
+                        &table.qualified_name(),
+                        &session.database,
+                        1,
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `COMMIT TRANSACTION`: closes one level; the snapshot is discarded when
@@ -706,9 +961,10 @@ impl Engine {
         }
         session.transaction_count -= 1;
         if session.transaction_count == 0 {
+            self.commit_touched(session);
             self.locks.release_transaction(session.id);
             session.snapshot = None;
-            session.touched = crate::catalog::Touched::default();
+            session.tx_snapshot = None;
             session.savepoints.clear();
         }
         Ok(())
@@ -728,6 +984,7 @@ impl Engine {
         session.transaction_count = 0;
         session.transaction_doomed = false;
         session.savepoints.clear();
+        session.tx_snapshot = None;
         self.restore_transaction(session);
         self.locks.release_transaction(session.id);
         Ok(())
@@ -978,8 +1235,19 @@ impl Engine {
             }
             self.locks.release_statement(session.id);
             match result {
-                Err(error) if error.is_lock_wait() => self.wait_for_locks(session)?,
+                Err(error) if error.is_lock_wait() => {
+                    if session.transaction_count == 0 {
+                        session.touched = crate::catalog::Touched::default();
+                    }
+                    self.wait_for_locks(session)?;
+                }
                 Err(error) => {
+                    if session.transaction_count == 0 {
+                        session.touched = crate::catalog::Touched::default();
+                    } else if error.number == 39_60 {
+                        let _ = self.rollback_transaction(session);
+                        session.deadlock_victim = true;
+                    }
                     tracing::debug!(
                         number = error.number,
                         message = %error.message,
@@ -1001,7 +1269,12 @@ impl Engine {
                     }
                     return Err(error);
                 }
-                result => return result,
+                result => {
+                    if session.transaction_count == 0 && !session.touched.is_empty() {
+                        self.commit_touched(session);
+                    }
+                    return result;
+                }
             }
         }
     }
@@ -1107,6 +1380,11 @@ impl Engine {
             Statement::Delete(delete) => {
                 self.with_trigger_transaction(session, &delete.table, |session| {
                     self.execute_delete(session, delete, outcome)
+                })?
+            }
+            Statement::Merge(merge) => {
+                self.with_trigger_transaction(session, &merge.target, |session| {
+                    self.execute_merge(session, merge, outcome)
                 })?
             }
             Statement::Truncate(truncate) => self.execute_truncate(session, truncate, outcome)?,
@@ -1572,19 +1850,68 @@ impl Engine {
                         )
                     })?;
                 self.with_write(session, |catalog, _session| {
-                    let mut restored = snapshot;
+                    let mut restored = snapshot.clone();
                     restored.name = normalize(database);
-                    catalog.insert_database(restored);
+                    catalog.insert_database(restored.clone());
+                    let mut committed = self
+                        .committed
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    committed.seq = committed.seq.saturating_add(1);
+                    committed.catalog.insert_database(restored);
                     Ok(())
                 })?;
             }
             Statement::DropDatabase(database) => {
                 self.with_write(session, |catalog, _session| {
                     catalog.remove_database(database);
+                    let mut committed = self
+                        .committed
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    committed.seq = committed.seq.saturating_add(1);
+                    committed.catalog.remove_database(database);
                     Ok(())
                 })?;
             }
-            Statement::AlterDatabase(_) => {}
+            Statement::AlterDatabase { database, option } => {
+                let target_db = if database.eq_ignore_ascii_case("CURRENT") {
+                    session.database.clone()
+                } else {
+                    database.clone()
+                };
+                match option {
+                    ir::AlterDatabaseOption::AllowSnapshotIsolation(enabled) => {
+                        let mut catalog = self.catalog_mut();
+                        let live_db = catalog
+                            .database_mut(&target_db)
+                            .ok_or_else(|| EngineError::unknown_database(&target_db, 1))?;
+                        live_db.allow_snapshot_isolation = *enabled;
+                        let mut committed = self
+                            .committed
+                            .write()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if let Some(committed_db) = committed.catalog.database_mut(&target_db) {
+                            committed_db.allow_snapshot_isolation = *enabled;
+                        }
+                    }
+                    ir::AlterDatabaseOption::ReadCommittedSnapshot(enabled) => {
+                        let mut catalog = self.catalog_mut();
+                        let live_db = catalog
+                            .database_mut(&target_db)
+                            .ok_or_else(|| EngineError::unknown_database(&target_db, 1))?;
+                        live_db.read_committed_snapshot = *enabled;
+                        let mut committed = self
+                            .committed
+                            .write()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if let Some(committed_db) = committed.catalog.database_mut(&target_db) {
+                            committed_db.read_committed_snapshot = *enabled;
+                        }
+                    }
+                    ir::AlterDatabaseOption::Other => {}
+                }
+            }
             Statement::BeginTransaction => {
                 self.begin_transaction(session);
             }
@@ -2401,11 +2728,9 @@ impl Engine {
     // -----------------------------------------------------------------------
 
     fn execute_query(&self, session: &Session, query: &Query) -> Result<ResultSet, EngineError> {
-        let catalog = self.catalog();
-        let database = catalog
-            .database(&session.database)
-            .ok_or_else(|| EngineError::unknown_database(&session.database, 1))?;
-        Ok(relational::execute(session, database, query)?.into_result_set())
+        self.with_read_database(session, |session, database| {
+            Ok(relational::execute(session, database, query)?.into_result_set())
+        })
     }
 
     fn execute_select_into(&self, session: &mut Session, query: &Query) -> Result<(), EngineError> {
@@ -2577,10 +2902,19 @@ impl Engine {
 
         let triggers = self.after_triggers(session, &insert.table, TriggerEvent::Insert);
         let database_name = Self::database_name(session);
+        if session.isolation_level() == 5
+            && session.transaction_count > 0
+            && session.tx_snapshot.is_none()
+        {
+            self.capture_tx_snapshot(session);
+        }
         let mutation = self.with_write(session, |catalog, session| {
             let database = catalog
                 .database(&database_name)
                 .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
+            if session.isolation_level() == 5 && !database.allow_snapshot_isolation {
+                return Err(EngineError::snapshot_not_allowed(&database_name, 1));
+            }
             let mut table = database
                 .table(&insert.table)
                 .cloned()
@@ -3062,14 +3396,47 @@ impl Engine {
         let cascade_rollback =
             has_cascade.then(|| self.catalog().database(&session.database).cloned());
         let database_name = Self::database_name(session);
+        if session.isolation_level() == 5
+            && session.transaction_count > 0
+            && session.tx_snapshot.is_none()
+        {
+            self.capture_tx_snapshot(session);
+        }
+        let snapshot_view = self.snapshot_view_for_write(session);
         let mutation = self.with_write(session, |catalog, session| {
             let database = catalog
                 .database(&database_name)
                 .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
+            if session.isolation_level() == 5 && !database.allow_snapshot_isolation {
+                return Err(EngineError::snapshot_not_allowed(&database_name, 1));
+            }
             let mut table = database
                 .table(&target)
                 .cloned()
                 .ok_or_else(|| EngineError::invalid_object(&target, 1))?;
+            if let Some((_, ref snap_db)) = snapshot_view
+                && let Some(mut snap_table) = snap_db.table(&target).cloned()
+            {
+                let mut snap_catalog = Catalog::new();
+                snap_catalog.insert_database(snap_db.clone());
+                let snap_resolver = Resolver {
+                    catalog: Some(&snap_catalog),
+                    temp: Some(&session.temp_tables),
+                    database: &session.database,
+                };
+                let _guard = ReadingSnapshotGuard::enter(session, true);
+                if let Ok(snap_mutation) =
+                    self.apply_update(session, snap_db, &mut snap_table, &snap_resolver, update)
+                {
+                    drop(_guard);
+                    self.lock_write(session, &snap_table, &snap_mutation.deleted, &[])?;
+                    self.check_snapshot_write_conflict(
+                        session,
+                        &snap_table,
+                        &snap_mutation.deleted,
+                    )?;
+                }
+            }
             let mutation = {
                 let resolver = Resolver {
                     catalog: Some(catalog),
@@ -3079,6 +3446,7 @@ impl Engine {
                 self.apply_update(session, database, &mut table, &resolver, update)?
             };
             self.lock_write(session, &table, &mutation.deleted, &mutation.inserted)?;
+            self.check_snapshot_write_conflict(session, &table, &mutation.deleted)?;
             table.rows.clone_from(&mutation.rows);
             catalog
                 .database_mut(&database_name)
@@ -3143,11 +3511,9 @@ impl Engine {
         }
     }
 
-    /// Records the rows a statement inserted so a rollback removes them.
+    /// Records the rows a statement inserted so a rollback removes them and a
+    /// commit applies them to the committed snapshot.
     fn record_insert_undo(&self, session: &mut Session, table: &str, rows: &[Vec<SqlValue>]) {
-        if session.transaction_count == 0 {
-            return;
-        }
         let Some(indices) = self.primary_key_indices(session, table) else {
             session
                 .touched
@@ -3160,16 +3526,17 @@ impl Engine {
             session.touched.row(
                 &database,
                 table,
-                crate::catalog::RowUndo { key, before: None },
+                crate::catalog::RowUndo {
+                    key,
+                    before: None,
+                    after: Some(row.clone()),
+                },
             );
         }
     }
 
     /// Records the before-image of every deleted row.
     fn record_delete_undo(&self, session: &mut Session, table: &str, rows: &[Vec<SqlValue>]) {
-        if session.transaction_count == 0 {
-            return;
-        }
         let Some(indices) = self.primary_key_indices(session, table) else {
             session
                 .touched
@@ -3185,6 +3552,7 @@ impl Engine {
                 crate::catalog::RowUndo {
                     key,
                     before: Some(row.clone()),
+                    after: None,
                 },
             );
         }
@@ -3199,9 +3567,6 @@ impl Engine {
         before: &[Vec<SqlValue>],
         after: &[Vec<SqlValue>],
     ) {
-        if session.transaction_count == 0 {
-            return;
-        }
         let Some(indices) = self.primary_key_indices(session, table) else {
             session
                 .touched
@@ -3212,21 +3577,33 @@ impl Engine {
         for (old, new) in before.iter().zip(after) {
             let old_key: Vec<SqlValue> = indices.iter().map(|index| old[*index].clone()).collect();
             let new_key: Vec<SqlValue> = indices.iter().map(|index| new[*index].clone()).collect();
-            session.touched.row(
-                &database,
-                table,
-                crate::catalog::RowUndo {
-                    key: old_key.clone(),
-                    before: Some(old.clone()),
-                },
-            );
-            if old_key != new_key {
+            if old_key == new_key {
+                session.touched.row(
+                    &database,
+                    table,
+                    crate::catalog::RowUndo {
+                        key: old_key,
+                        before: Some(old.clone()),
+                        after: Some(new.clone()),
+                    },
+                );
+            } else {
+                session.touched.row(
+                    &database,
+                    table,
+                    crate::catalog::RowUndo {
+                        key: old_key,
+                        before: Some(old.clone()),
+                        after: None,
+                    },
+                );
                 session.touched.row(
                     &database,
                     table,
                     crate::catalog::RowUndo {
                         key: new_key,
                         before: None,
+                        after: Some(new.clone()),
                     },
                 );
             }
@@ -3508,14 +3885,52 @@ impl Engine {
         let rollback =
             (!triggers.is_empty()).then(|| self.catalog().database(&session.database).cloned());
         let database_name = Self::database_name(session);
+        if session.isolation_level() == 5
+            && session.transaction_count > 0
+            && session.tx_snapshot.is_none()
+        {
+            self.capture_tx_snapshot(session);
+        }
+        let snapshot_view = self.snapshot_view_for_write(session);
         let mutation = self.with_write(session, |catalog, session| {
             let database = catalog
                 .database(&database_name)
                 .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
+            if session.isolation_level() == 5 && !database.allow_snapshot_isolation {
+                return Err(EngineError::snapshot_not_allowed(&database_name, 1));
+            }
             let mut table = database
                 .table(&delete.table)
                 .cloned()
                 .ok_or_else(|| EngineError::invalid_object(&delete.table, 1))?;
+            if let Some((_, ref snap_db)) = snapshot_view
+                && let Some(mut snap_table) = snap_db.table(&delete.table).cloned()
+            {
+                let mut snap_catalog = Catalog::new();
+                snap_catalog.insert_database(snap_db.clone());
+                let snap_resolver = Resolver {
+                    catalog: Some(&snap_catalog),
+                    temp: Some(&session.temp_tables),
+                    database: &session.database,
+                };
+                let _guard = ReadingSnapshotGuard::enter(session, true);
+                if let Ok(snap_mutation) = self.apply_delete(
+                    session,
+                    snap_db,
+                    &mut snap_table,
+                    &snap_resolver,
+                    delete,
+                    true,
+                ) {
+                    drop(_guard);
+                    self.lock_write(session, &snap_table, &snap_mutation.deleted, &[])?;
+                    self.check_snapshot_write_conflict(
+                        session,
+                        &snap_table,
+                        &snap_mutation.deleted,
+                    )?;
+                }
+            }
             let mutation = {
                 let resolver = Resolver {
                     catalog: Some(catalog),
@@ -3532,6 +3947,7 @@ impl Engine {
                 )?
             };
             self.lock_write(session, &table, &mutation.deleted, &mutation.inserted)?;
+            self.check_snapshot_write_conflict(session, &table, &mutation.deleted)?;
             table.rows.clone_from(&mutation.rows);
             catalog
                 .database_mut(&database_name)
@@ -3573,6 +3989,855 @@ impl Engine {
             return Err(error);
         }
         self.finish_mutation(session, outcome, mutation.affected, mutation.output);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // MERGE
+    // -----------------------------------------------------------------------
+
+    fn execute_merge(
+        &self,
+        session: &mut Session,
+        merge: &Merge,
+        outcome: &mut BatchOutcome,
+    ) -> Result<(), EngineError> {
+        if let Some(kind) = ScopedTable::of(&merge.target) {
+            let mut table = session
+                .scoped_table(kind, &merge.target)
+                .cloned()
+                .ok_or_else(|| missing_table(&merge.target, 1))?;
+            let result = self.with_read_database(session, |session, database| {
+                let catalog = self.catalog();
+                let resolver = Resolver {
+                    catalog: Some(&catalog),
+                    temp: Some(&session.temp_tables),
+                    database: &session.database,
+                };
+                self.apply_merge(session, database, &mut table, &resolver, merge, false)
+            })?;
+            table.rows.clone_from(&result.rows);
+            self.record_last_identity(session, &merge.target, &result.inserted);
+            session.store_scoped_table(kind, &merge.target, table);
+            if let Some(target) = &merge.output_into {
+                if let Some(output) = result.output {
+                    self.store_merge_output_into(
+                        session,
+                        target,
+                        &merge.output_into_columns,
+                        output,
+                    )?;
+                }
+                self.finish_mutation(session, outcome, result.affected, None);
+            } else {
+                self.finish_mutation(session, outcome, result.affected, result.output);
+            }
+            return Ok(());
+        }
+
+        let insert_triggers = self.after_triggers(session, &merge.target, TriggerEvent::Insert);
+        let update_triggers = self.after_triggers(session, &merge.target, TriggerEvent::Update);
+        let delete_triggers = self.after_triggers(session, &merge.target, TriggerEvent::Delete);
+        let rollback = (!delete_triggers.is_empty())
+            .then(|| self.catalog().database(&session.database).cloned());
+        let database_name = Self::database_name(session);
+        if session.isolation_level() == 5
+            && session.transaction_count > 0
+            && session.tx_snapshot.is_none()
+        {
+            self.capture_tx_snapshot(session);
+        }
+        let snapshot_view = self.snapshot_view_for_write(session);
+        let result = self.with_write(session, |catalog, session| {
+            let database = catalog
+                .database(&database_name)
+                .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
+            if session.isolation_level() == 5 && !database.allow_snapshot_isolation {
+                return Err(EngineError::snapshot_not_allowed(&database_name, 1));
+            }
+            let mut table = database
+                .table(&merge.target)
+                .cloned()
+                .ok_or_else(|| EngineError::invalid_object(&merge.target, 1))?;
+            if let Some((_, ref snap_db)) = snapshot_view
+                && let Some(mut snap_table) = snap_db.table(&merge.target).cloned()
+            {
+                let mut snap_catalog = Catalog::new();
+                snap_catalog.insert_database(snap_db.clone());
+                let snap_resolver = Resolver {
+                    catalog: Some(&snap_catalog),
+                    temp: Some(&session.temp_tables),
+                    database: &session.database,
+                };
+                let _guard = ReadingSnapshotGuard::enter(session, true);
+                if let Ok(snap_res) = self.apply_merge(
+                    session,
+                    snap_db,
+                    &mut snap_table,
+                    &snap_resolver,
+                    merge,
+                    true,
+                ) {
+                    drop(_guard);
+                    let mut snap_modified = snap_res.deleted;
+                    snap_modified.extend(snap_res.updated_before);
+                    self.lock_write(session, &snap_table, &snap_modified, &[])?;
+                    self.check_snapshot_write_conflict(session, &snap_table, &snap_modified)?;
+                }
+            }
+            let result = {
+                let resolver = Resolver {
+                    catalog: Some(catalog),
+                    temp: Some(&session.temp_tables),
+                    database: &session.database,
+                };
+                self.apply_merge(
+                    session,
+                    database,
+                    &mut table,
+                    &resolver,
+                    merge,
+                    !delete_triggers.is_empty(),
+                )?
+            };
+            let mut before_rows = result.deleted.clone();
+            before_rows.extend(result.updated_before.iter().cloned());
+            let mut after_rows = result.inserted.clone();
+            after_rows.extend(result.updated_after.iter().cloned());
+            self.lock_write(session, &table, &before_rows, &after_rows)?;
+            self.check_snapshot_write_conflict(session, &table, &before_rows)?;
+            table.rows.clone_from(&result.rows);
+            catalog
+                .database_mut(&database_name)
+                .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?
+                .insert_table(table);
+            Ok(result)
+        })?;
+
+        session.touch_table(&merge.target);
+        if !result.deleted.is_empty() {
+            self.record_delete_undo(session, &merge.target, &result.deleted);
+            for (table, rows) in
+                self.cascade_delete_rows(session, &merge.target, &result.deleted)?
+            {
+                session.touch_table(&table);
+                self.record_delete_undo(session, &table, &rows);
+            }
+        }
+        if !result.updated_before.is_empty() {
+            self.record_update_undo(
+                session,
+                &merge.target,
+                &result.updated_before,
+                &result.updated_after,
+            );
+        }
+        if !result.inserted.is_empty() {
+            self.record_last_identity(session, &merge.target, &result.inserted);
+            self.record_insert_undo(session, &merge.target, &result.inserted);
+        }
+
+        if !result.inserted.is_empty() && !insert_triggers.is_empty() {
+            self.fire_triggers(
+                session,
+                &merge.target,
+                &insert_triggers,
+                &result.inserted,
+                &[],
+                &std::collections::BTreeSet::new(),
+            )?;
+        }
+        if !result.updated_after.is_empty() && !update_triggers.is_empty() {
+            self.fire_triggers(
+                session,
+                &merge.target,
+                &update_triggers,
+                &result.updated_after,
+                &result.updated_before,
+                &result.updated_columns,
+            )?;
+        }
+        if !result.deleted.is_empty() && !delete_triggers.is_empty() {
+            self.fire_triggers(
+                session,
+                &merge.target,
+                &delete_triggers,
+                &[],
+                &result.deleted,
+                &std::collections::BTreeSet::new(),
+            )?;
+            if let Err(error) =
+                self.verify_deleted_references(session, &merge.target, &result.deleted)
+            {
+                if let Some(Some(before)) = rollback {
+                    self.catalog
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert_database(before);
+                }
+                return Err(error);
+            }
+        }
+
+        if let Some(target) = &merge.output_into {
+            if let Some(output) = result.output {
+                self.store_merge_output_into(session, target, &merge.output_into_columns, output)?;
+            }
+            self.finish_mutation(session, outcome, result.affected, None);
+        } else {
+            self.finish_mutation(session, outcome, result.affected, result.output);
+        }
+        Ok(())
+    }
+
+    fn apply_merge(
+        &self,
+        session: &Session,
+        database: &Database,
+        table: &mut Table,
+        resolver: &Resolver<'_>,
+        merge: &Merge,
+        defer_delete_references: bool,
+    ) -> Result<MergeMutation, EngineError> {
+        let source = relational::execute_from_tables_with_ctes(
+            session,
+            database,
+            std::slice::from_ref(&merge.source),
+            &merge.with,
+        )?;
+        let target_qualifier = merge
+            .target_alias
+            .as_deref()
+            .unwrap_or_else(|| resolve_name(&merge.target))
+            .to_owned();
+
+        let mut combined_fields = Vec::with_capacity(table.columns.len() + source.fields.len());
+        for column in &table.columns {
+            combined_fields.push(relational::Field {
+                name: column.name.clone(),
+                qualifier: Some(target_qualifier.clone()),
+                data_type: column.data_type,
+            });
+        }
+        combined_fields.extend(source.fields.iter().cloned());
+        let mut combined_rel = relational::Relation::from_fields(combined_fields, vec![Vec::new()]);
+        let eval_combined = |rel: &mut relational::Relation,
+                             expr: &Expr,
+                             row: &[SqlValue]|
+         -> Result<SqlValue, EngineError> {
+            rel.rows[0].clear();
+            rel.rows[0].extend_from_slice(row);
+            relational::eval_relation_row(session, database, expr, rel, 0)
+        };
+
+        let limit = match &merge.limit {
+            Some(expr) => {
+                let value = relational::eval_row(session, database, expr, &[], &[], "")?;
+                let count = int_of(&value).unwrap_or(0);
+                if count < 0 {
+                    return Err(EngineError::new(
+                        1060,
+                        15,
+                        1,
+                        "The number of rows provided for a TOP or FETCH clauses row count \
+                         parameter must be an integer.",
+                        1,
+                    ));
+                }
+                Some(usize::try_from(count).unwrap_or(0))
+            }
+            None => None,
+        };
+
+        enum PlannedTarget<'a> {
+            Update {
+                assignments: &'a [ir::Assignment],
+                combined_row: Vec<SqlValue>,
+                source_idx: Option<usize>,
+            },
+            Delete {
+                source_idx: Option<usize>,
+            },
+        }
+        struct PlannedInsert<'a> {
+            columns: &'a [String],
+            values: Option<&'a [Expr]>,
+            combined_row: Vec<SqlValue>,
+            source_idx: usize,
+        }
+
+        let null_target = vec![SqlValue::Null; table.columns.len()];
+        let null_source = vec![SqlValue::Null; source.fields.len()];
+        let mut target_matched = vec![false; table.rows.len()];
+        let mut source_matched = vec![false; source.rows.len()];
+        let mut target_actions: Vec<Option<PlannedTarget<'_>>> =
+            (0..table.rows.len()).map(|_| None).collect();
+        let mut planned_inserts: Vec<PlannedInsert<'_>> = Vec::new();
+        let mut total_actions = 0_usize;
+
+        // Pass 1: MATCHED pairs.
+        for (s_idx, s_row) in source.rows.iter().enumerate() {
+            for (t_idx, t_row) in table.rows.iter().enumerate() {
+                let mut combined = Vec::with_capacity(t_row.len() + s_row.len());
+                combined.extend_from_slice(t_row);
+                combined.extend_from_slice(s_row);
+                let matched = eval_combined(&mut combined_rel, &merge.on, &combined)?
+                    .as_sql_bool()
+                    .unwrap_or(false);
+                if !matched {
+                    continue;
+                }
+                target_matched[t_idx] = true;
+                source_matched[s_idx] = true;
+                for clause in &merge.clauses {
+                    if clause.kind != MergeClauseKind::Matched {
+                        continue;
+                    }
+                    let pred_ok = match &clause.predicate {
+                        Some(pred) => eval_combined(&mut combined_rel, pred, &combined)?
+                            .as_sql_bool()
+                            .unwrap_or(false),
+                        None => true,
+                    };
+                    if !pred_ok {
+                        continue;
+                    }
+                    // SQL Server Msg 8672: a single target row cannot be updated or
+                    // deleted more than once by MERGE.
+                    if target_actions[t_idx].is_some() {
+                        return Err(EngineError::merge_duplicate_match(1));
+                    }
+                    if limit.is_some_and(|cap| total_actions >= cap) {
+                        break;
+                    }
+                    let planned = match &clause.action {
+                        MergeAction::Update(assignments) => PlannedTarget::Update {
+                            assignments,
+                            combined_row: combined.clone(),
+                            source_idx: Some(s_idx),
+                        },
+                        MergeAction::Delete => PlannedTarget::Delete {
+                            source_idx: Some(s_idx),
+                        },
+                        MergeAction::Insert { .. } => {
+                            return Err(EngineError::syntax_near("INSERT", 1));
+                        }
+                    };
+                    target_actions[t_idx] = Some(planned);
+                    total_actions += 1;
+                    break;
+                }
+            }
+        }
+
+        // Pass 2: WHEN NOT MATCHED [BY TARGET] (unmatched source rows).
+        for (s_idx, s_row) in source.rows.iter().enumerate() {
+            if source_matched[s_idx] {
+                continue;
+            }
+            if limit.is_some_and(|cap| total_actions >= cap) {
+                break;
+            }
+            let mut combined = Vec::with_capacity(null_target.len() + s_row.len());
+            combined.extend_from_slice(&null_target);
+            combined.extend_from_slice(s_row);
+            for clause in &merge.clauses {
+                if clause.kind != MergeClauseKind::NotMatchedByTarget {
+                    continue;
+                }
+                let pred_ok = match &clause.predicate {
+                    Some(pred) => eval_combined(&mut combined_rel, pred, &combined)?
+                        .as_sql_bool()
+                        .unwrap_or(false),
+                    None => true,
+                };
+                if !pred_ok {
+                    continue;
+                }
+                if let MergeAction::Insert { columns, values } = &clause.action {
+                    planned_inserts.push(PlannedInsert {
+                        columns,
+                        values: values.as_deref(),
+                        combined_row: combined,
+                        source_idx: s_idx,
+                    });
+                    total_actions += 1;
+                }
+                break;
+            }
+        }
+
+        // Pass 3: WHEN NOT MATCHED BY SOURCE (unmatched target rows).
+        for (t_idx, t_row) in table.rows.iter().enumerate() {
+            if target_matched[t_idx] {
+                continue;
+            }
+            if limit.is_some_and(|cap| total_actions >= cap) {
+                break;
+            }
+            let mut combined = Vec::with_capacity(t_row.len() + null_source.len());
+            combined.extend_from_slice(t_row);
+            combined.extend_from_slice(&null_source);
+            for clause in &merge.clauses {
+                if clause.kind != MergeClauseKind::NotMatchedBySource {
+                    continue;
+                }
+                let pred_ok = match &clause.predicate {
+                    Some(pred) => eval_combined(&mut combined_rel, pred, &combined)?
+                        .as_sql_bool()
+                        .unwrap_or(false),
+                    None => true,
+                };
+                if !pred_ok {
+                    continue;
+                }
+                let planned = match &clause.action {
+                    MergeAction::Update(assignments) => PlannedTarget::Update {
+                        assignments,
+                        combined_row: combined,
+                        source_idx: None,
+                    },
+                    MergeAction::Delete => PlannedTarget::Delete { source_idx: None },
+                    MergeAction::Insert { .. } => {
+                        return Err(EngineError::syntax_near("INSERT", 1));
+                    }
+                };
+                target_actions[t_idx] = Some(planned);
+                total_actions += 1;
+                break;
+            }
+        }
+
+        // Pass 4: Materialize updated, deleted, and inserted rows.
+        let identity_index = table.identity_column();
+        let mut new_rows = Vec::with_capacity(table.rows.len() + planned_inserts.len());
+        let mut changed_flags = Vec::with_capacity(table.rows.len() + planned_inserts.len());
+        let mut updated_before = Vec::new();
+        let mut updated_after = Vec::new();
+        let mut deleted = Vec::new();
+        let mut inserted = Vec::new();
+        let mut updated_columns = std::collections::BTreeSet::new();
+        let mut output_entries: Vec<MergeOutputEntry> = Vec::new();
+
+        for (t_idx, action) in target_actions.into_iter().enumerate() {
+            let old_row = &table.rows[t_idx];
+            match action {
+                None => {
+                    new_rows.push(old_row.clone());
+                    changed_flags.push(false);
+                }
+                Some(PlannedTarget::Delete { source_idx }) => {
+                    if !defer_delete_references
+                        && let Some((constraint, child_table, child_column)) =
+                            self.blocking_reference(table, old_row, resolver)?
+                    {
+                        return Err(EngineError::reference_constraint(
+                            "MERGE",
+                            &constraint,
+                            &session.database,
+                            &child_table,
+                            &child_column,
+                            1,
+                        ));
+                    }
+                    deleted.push(old_row.clone());
+                    output_entries.push(MergeOutputEntry {
+                        action: "DELETE",
+                        inserted: None,
+                        deleted: Some(old_row.clone()),
+                        source_idx,
+                    });
+                }
+                Some(PlannedTarget::Update {
+                    assignments,
+                    combined_row,
+                    source_idx,
+                }) => {
+                    let mut new_row = old_row.clone();
+                    for assignment in assignments {
+                        let col_idx = table
+                            .column_index(&assignment.target)
+                            .ok_or_else(|| invalid_column(&assignment.target))?;
+                        if Some(col_idx) == identity_index {
+                            return Err(EngineError::identity_update(
+                                &table.columns[col_idx].name,
+                                1,
+                            ));
+                        }
+                        let raw_val = if is_default_keyword(&assignment.value) {
+                            match &table.columns[col_idx].default {
+                                Some(default) => {
+                                    relational::eval_row(session, database, default, &[], &[], "")?
+                                }
+                                None => SqlValue::Null,
+                            }
+                        } else {
+                            eval_combined(&mut combined_rel, &assignment.value, &combined_row)?
+                        };
+                        new_row[col_idx] =
+                            self.column_value(session, table, col_idx, raw_val, "UPDATE")?;
+                        updated_columns.insert(normalize(&assignment.target));
+                    }
+                    updated_before.push(old_row.clone());
+                    updated_after.push(new_row.clone());
+                    output_entries.push(MergeOutputEntry {
+                        action: "UPDATE",
+                        inserted: Some(new_row.clone()),
+                        deleted: Some(old_row.clone()),
+                        source_idx,
+                    });
+                    new_rows.push(new_row);
+                    changed_flags.push(true);
+                }
+            }
+        }
+
+        for plan in planned_inserts {
+            let defaults_only = plan.values.is_none();
+            let targets: Vec<usize> = if defaults_only {
+                Vec::new()
+            } else if plan.columns.is_empty() {
+                (0..table.columns.len())
+                    .filter(|index| Some(*index) != identity_index)
+                    .collect()
+            } else {
+                plan.columns
+                    .iter()
+                    .map(|name| table.column_index(name).ok_or_else(|| invalid_column(name)))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let supplied = plan.values.unwrap_or(&[]);
+            if !defaults_only && supplied.len() != targets.len() {
+                return Err(EngineError::column_count(1));
+            }
+            let mut row = vec![SqlValue::Null; table.columns.len()];
+            let mut provided = vec![false; table.columns.len()];
+            for (index, expr) in targets.iter().zip(supplied) {
+                if is_default_keyword(expr) {
+                    if Some(*index) == identity_index {
+                        return Err(EngineError::identity_insert(
+                            &table.columns[*index].name,
+                            &table.name,
+                            1,
+                        ));
+                    }
+                    let value = match &table.columns[*index].default {
+                        Some(default) => {
+                            relational::eval_row(session, database, default, &[], &[], "")?
+                        }
+                        None => SqlValue::Null,
+                    };
+                    row[*index] = self.column_value(session, table, *index, value, "INSERT")?;
+                    provided[*index] = true;
+                    continue;
+                }
+                if Some(*index) == identity_index {
+                    let allowed = session
+                        .identity_insert
+                        .as_deref()
+                        .is_some_and(|name| normalize(name) == normalize(&table.name));
+                    if !allowed {
+                        return Err(EngineError::identity_insert(
+                            &table.columns[*index].name,
+                            &table.name,
+                            1,
+                        ));
+                    }
+                    let value = eval_combined(&mut combined_rel, expr, &plan.combined_row)?;
+                    let coerced = self.column_value(session, table, *index, value, "INSERT")?;
+                    if let Ok(generated) = coerced.to_display_string().parse::<i64>() {
+                        table.observe_identity(*index, generated);
+                    }
+                    row[*index] = coerced;
+                    provided[*index] = true;
+                    continue;
+                }
+                let value = eval_combined(&mut combined_rel, expr, &plan.combined_row)?;
+                row[*index] = self.column_value(session, table, *index, value, "INSERT")?;
+                provided[*index] = true;
+            }
+            for index in 0..table.columns.len() {
+                if provided[index] {
+                    continue;
+                }
+                if Some(index) == identity_index {
+                    if let Some(generated) = table.next_identity(index) {
+                        row[index] = self
+                            .coerce(SqlValue::BigInt(generated), table.columns[index].data_type)?;
+                    }
+                } else if let Some(default) = table.columns[index].default.clone() {
+                    let value = relational::eval_row(session, database, &default, &[], &[], "")?;
+                    row[index] = self.column_value(session, table, index, value, "INSERT")?;
+                } else if !table.columns[index].nullable {
+                    return Err(EngineError::null_violation(
+                        &table.columns[index].name,
+                        &table.name,
+                        "INSERT",
+                        1,
+                    ));
+                }
+            }
+            inserted.push(row.clone());
+            output_entries.push(MergeOutputEntry {
+                action: "INSERT",
+                inserted: Some(row.clone()),
+                deleted: None,
+                source_idx: Some(plan.source_idx),
+            });
+            new_rows.push(row);
+            changed_flags.push(true);
+        }
+
+        // Validate PK, UNIQUE constraints, and unique indexes on the resulting table.
+        self.check_unique_updates(table, &new_rows, &changed_flags)?;
+
+        // Validate foreign keys for updated and inserted rows.
+        let mut parent_keys = ParentKeys::new();
+        for row in updated_after.iter().chain(inserted.iter()) {
+            self.check_foreign_keys(session, table, row, resolver, &mut parent_keys, "MERGE")?;
+        }
+
+        // Build OUTPUT result set if requested.
+        let output = if merge.output.is_empty() {
+            None
+        } else {
+            Some(self.build_merge_output(
+                session,
+                database,
+                table,
+                &source,
+                &merge.output,
+                &output_entries,
+            )?)
+        };
+
+        let affected = deleted.len() + updated_after.len() + inserted.len();
+        Ok(MergeMutation {
+            rows: new_rows,
+            affected,
+            output,
+            inserted,
+            updated_before,
+            updated_after,
+            deleted,
+            updated_columns,
+        })
+    }
+
+    fn build_merge_output(
+        &self,
+        session: &Session,
+        database: &Database,
+        table: &Table,
+        source: &relational::Relation,
+        items: &[SelectItem],
+        entries: &[MergeOutputEntry],
+    ) -> Result<ResultSet, EngineError> {
+        let mut fields = Vec::with_capacity(1 + table.columns.len() * 2 + source.fields.len());
+        fields.push(relational::Field {
+            name: "$action".to_owned(),
+            qualifier: None,
+            data_type: SqlType::NVarChar { length: 10 },
+        });
+        for column in &table.columns {
+            fields.push(relational::Field {
+                name: column.name.clone(),
+                qualifier: Some("inserted".to_owned()),
+                data_type: column.data_type,
+            });
+        }
+        for column in &table.columns {
+            fields.push(relational::Field {
+                name: column.name.clone(),
+                qualifier: Some("deleted".to_owned()),
+                data_type: column.data_type,
+            });
+        }
+        fields.extend(source.fields.iter().cloned());
+        let mut output_rel = relational::Relation::from_fields(fields, vec![Vec::new()]);
+
+        let mut columns = Vec::new();
+        for item in items {
+            match &item.expr {
+                Expr::Star => {
+                    columns.extend(table.columns.iter().map(TableColumn::result_column));
+                }
+                Expr::QualifiedWildcard(qualifier) => {
+                    let lower = qualifier.to_ascii_lowercase();
+                    if lower == "inserted" || lower == "deleted" {
+                        columns.extend(table.columns.iter().map(TableColumn::result_column));
+                    } else {
+                        let matched: Vec<_> = source
+                            .fields
+                            .iter()
+                            .filter(|f| {
+                                f.qualifier
+                                    .as_deref()
+                                    .is_some_and(|q| q.eq_ignore_ascii_case(qualifier))
+                            })
+                            .map(|f| Column::new(f.name.clone(), f.data_type, true))
+                            .collect();
+                        if matched.is_empty() {
+                            return Err(EngineError::new(
+                                4104,
+                                16,
+                                1,
+                                format!(
+                                    "The multi-part identifier \"{qualifier}.*\" could not be bound."
+                                ),
+                                1,
+                            ));
+                        }
+                        columns.extend(matched);
+                    }
+                }
+                expr => {
+                    let name = item.alias.clone().unwrap_or_else(|| output_name(expr));
+                    let data_type = if matches!(expr, Expr::Identifier(id) if id.eq_ignore_ascii_case("$action"))
+                    {
+                        SqlType::NVarChar { length: 10 }
+                    } else if let Expr::CompoundIdentifier(parts) = expr
+                        && parts.len() == 2
+                        && (parts[0].eq_ignore_ascii_case("inserted")
+                            || parts[0].eq_ignore_ascii_case("deleted"))
+                        && let Some(col) =
+                            table.column_index(&parts[1]).and_then(|i| table.column(i))
+                    {
+                        col.data_type
+                    } else {
+                        SqlType::NVarChar { length: 4000 }
+                    };
+                    columns.push(Column::new(name, data_type, true));
+                }
+            }
+        }
+
+        let null_target = vec![SqlValue::Null; table.columns.len()];
+        let null_source = vec![SqlValue::Null; source.fields.len()];
+        let mut result = ResultSet::new(columns);
+        for entry in entries {
+            let ins_slice = entry.inserted.as_deref().unwrap_or(&null_target);
+            let del_slice = entry.deleted.as_deref().unwrap_or(&null_target);
+            let src_slice = entry
+                .source_idx
+                .and_then(|idx| source.rows.get(idx))
+                .map(Vec::as_slice)
+                .unwrap_or(&null_source);
+            let mut full_row = Vec::with_capacity(output_rel.fields.len());
+            full_row.push(SqlValue::String(entry.action.to_owned()));
+            full_row.extend_from_slice(ins_slice);
+            full_row.extend_from_slice(del_slice);
+            full_row.extend_from_slice(src_slice);
+
+            let mut out_row = Vec::new();
+            for item in items {
+                match &item.expr {
+                    Expr::Star => {
+                        let primary = entry
+                            .inserted
+                            .as_deref()
+                            .or(entry.deleted.as_deref())
+                            .unwrap_or(&null_target);
+                        out_row.extend_from_slice(primary);
+                    }
+                    Expr::QualifiedWildcard(qualifier) => {
+                        let lower = qualifier.to_ascii_lowercase();
+                        if lower == "inserted" {
+                            out_row.extend_from_slice(ins_slice);
+                        } else if lower == "deleted" {
+                            out_row.extend_from_slice(del_slice);
+                        } else {
+                            for (idx, field) in source.fields.iter().enumerate() {
+                                if field
+                                    .qualifier
+                                    .as_deref()
+                                    .is_some_and(|q| q.eq_ignore_ascii_case(qualifier))
+                                {
+                                    out_row.push(src_slice[idx].clone());
+                                }
+                            }
+                        }
+                    }
+                    expr => {
+                        output_rel.rows[0].clear();
+                        output_rel.rows[0].extend_from_slice(&full_row);
+                        let val =
+                            relational::eval_relation_row(session, database, expr, &output_rel, 0)?;
+                        out_row.push(val);
+                    }
+                }
+            }
+            result.push_row(out_row);
+        }
+        Ok(result)
+    }
+
+    fn store_merge_output_into(
+        &self,
+        session: &mut Session,
+        target: &str,
+        target_columns: &[String],
+        output: ResultSet,
+    ) -> Result<(), EngineError> {
+        if let Some(kind) = ScopedTable::of(target) {
+            let mut table = session
+                .scoped_table(kind, target)
+                .cloned()
+                .ok_or_else(|| missing_table(target, 1))?;
+            let indices: Vec<usize> = if target_columns.is_empty() {
+                (0..table.columns.len()).collect()
+            } else {
+                target_columns
+                    .iter()
+                    .map(|c| table.column_index(c).ok_or_else(|| invalid_column(c)))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            if indices.len() != output.columns.len() {
+                return Err(EngineError::column_count(1));
+            }
+            for out_row in output.rows {
+                let mut row = vec![SqlValue::Null; table.columns.len()];
+                for (val, &col_idx) in out_row.into_iter().zip(&indices) {
+                    row[col_idx] = relational::coerce(val, table.columns[col_idx].data_type)?;
+                }
+                table.push_row(row);
+            }
+            session.store_scoped_table(kind, target, table);
+            return Ok(());
+        }
+
+        let database_name = Self::database_name(session);
+        let inserted = self.with_write(session, |catalog, _session| {
+            let database = catalog
+                .database_mut(&database_name)
+                .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
+            let table = database
+                .table_mut(target)
+                .ok_or_else(|| EngineError::invalid_object(target, 1))?;
+            let indices: Vec<usize> = if target_columns.is_empty() {
+                (0..table.columns.len()).collect()
+            } else {
+                target_columns
+                    .iter()
+                    .map(|c| table.column_index(c).ok_or_else(|| invalid_column(c)))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            if indices.len() != output.columns.len() {
+                return Err(EngineError::column_count(1));
+            }
+            let mut added = Vec::with_capacity(output.rows.len());
+            for out_row in output.rows {
+                let mut row = vec![SqlValue::Null; table.columns.len()];
+                for (val, &col_idx) in out_row.into_iter().zip(&indices) {
+                    row[col_idx] = relational::coerce(val, table.columns[col_idx].data_type)?;
+                }
+                table.push_row(row.clone());
+                added.push(row);
+            }
+            Ok(added)
+        })?;
+        session.touch_table(target);
+        self.record_insert_undo(session, target, &inserted);
         Ok(())
     }
 
@@ -5535,13 +6800,9 @@ impl Engine {
                     scope.values,
                     scope.qualifier,
                 ),
-                None => {
-                    let catalog = self.catalog();
-                    let database = catalog
-                        .database(&session.database)
-                        .ok_or_else(|| EngineError::unknown_database(&session.database, 1))?;
+                None => self.with_read_database(session, |session, database| {
                     relational::eval_statement(session, database, expr)
-                }
+                }),
             },
         }
     }
@@ -6360,6 +7621,24 @@ struct Mutation {
     /// `SET @sequencial = sequencial = …` form. Applied by the caller, which
     /// owns the session mutably once the write lock is released.
     variables: Vec<(String, SqlValue)>,
+}
+
+struct MergeMutation {
+    rows: Vec<Vec<SqlValue>>,
+    affected: usize,
+    output: Option<ResultSet>,
+    inserted: Vec<Vec<SqlValue>>,
+    updated_before: Vec<Vec<SqlValue>>,
+    updated_after: Vec<Vec<SqlValue>>,
+    deleted: Vec<Vec<SqlValue>>,
+    updated_columns: std::collections::BTreeSet<String>,
+}
+
+struct MergeOutputEntry {
+    action: &'static str,
+    inserted: Option<Vec<SqlValue>>,
+    deleted: Option<Vec<SqlValue>>,
+    source_idx: Option<usize>,
 }
 
 /// SQL Server's nesting limit for procedures, functions, triggers and views.
