@@ -4038,7 +4038,8 @@ impl Engine {
         let insert_triggers = self.after_triggers(session, &merge.target, TriggerEvent::Insert);
         let update_triggers = self.after_triggers(session, &merge.target, TriggerEvent::Update);
         let delete_triggers = self.after_triggers(session, &merge.target, TriggerEvent::Delete);
-        let rollback = (!delete_triggers.is_empty())
+        let has_cascade_update = self.has_cascade_update_children(session, &merge.target);
+        let rollback = (!delete_triggers.is_empty() || has_cascade_update)
             .then(|| self.catalog().database(&session.database).cloned());
         let database_name = Self::database_name(session);
         if session.isolation_level() == 5
@@ -4131,6 +4132,22 @@ impl Engine {
                 &result.updated_before,
                 &result.updated_after,
             );
+        }
+        if has_cascade_update
+            && let Err(error) = self.cascade_update_rows(
+                session,
+                &merge.target,
+                &result.updated_before,
+                &result.updated_after,
+            )
+        {
+            if let Some(Some(before)) = &rollback {
+                self.catalog
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert_database(before.clone());
+            }
+            return Err(error);
         }
         if !result.inserted.is_empty() {
             self.record_last_identity(session, &merge.target, &result.inserted);
@@ -4586,6 +4603,15 @@ impl Engine {
             });
             new_rows.push(row);
             changed_flags.push(true);
+        }
+
+        // MERGE is INSERT/UPDATE/DELETE underneath, so the CHECK constraints
+        // see the same rows those statements would produce.
+        for row in &updated_after {
+            self.check_check_constraints(session, database, table, row, "UPDATE")?;
+        }
+        for row in &inserted {
+            self.check_check_constraints(session, database, table, row, "INSERT")?;
         }
 
         // Validate PK, UNIQUE constraints, and unique indexes on the resulting table.

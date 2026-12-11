@@ -399,3 +399,113 @@ fn merge_with_cte_and_top() {
     assert!(outcome.error.is_none(), "merge failed: {:?}", outcome.error);
     assert_eq!(session.row_count, 2);
 }
+
+#[test]
+fn merge_enforces_check_constraints() {
+    let engine = Engine::new();
+    let mut session = Session::new("demo", "sa");
+    assert!(
+        engine
+            .execute(
+                &mut session,
+                "CREATE TABLE dbo.checked (
+                     id INT PRIMARY KEY,
+                     qty INT NOT NULL CONSTRAINT ck_checked_qty CHECK (qty > 0)
+                 )",
+            )
+            .error
+            .is_none()
+    );
+    assert!(
+        engine
+            .execute(
+                &mut session,
+                "INSERT INTO dbo.checked (id, qty) VALUES (1, 10)"
+            )
+            .error
+            .is_none()
+    );
+
+    // A matched UPDATE that violates the CHECK is Msg 547.
+    let update = engine.execute(
+        &mut session,
+        "MERGE INTO dbo.checked AS t
+         USING (VALUES (1, 0)) AS s (id, qty)
+         ON t.id = s.id
+         WHEN MATCHED THEN UPDATE SET t.qty = s.qty;",
+    );
+    let err = update
+        .error
+        .unwrap_or_else(|| panic!("expected CHECK violation"));
+    assert_eq!(err.number, 547);
+
+    // A WHEN NOT MATCHED INSERT that violates it is also Msg 547.
+    let insert = engine.execute(
+        &mut session,
+        "MERGE INTO dbo.checked AS t
+         USING (VALUES (2, -5)) AS s (id, qty)
+         ON t.id = s.id
+         WHEN NOT MATCHED THEN INSERT (id, qty) VALUES (s.id, s.qty);",
+    );
+    let err = insert
+        .error
+        .unwrap_or_else(|| panic!("expected CHECK violation"));
+    assert_eq!(err.number, 547);
+
+    let rows = engine
+        .execute(&mut session, "SELECT id, qty FROM dbo.checked ORDER BY id")
+        .result_sets[0]
+        .rows
+        .clone();
+    assert_eq!(rows, vec![vec![SqlValue::Int(1), SqlValue::Int(10)]]);
+}
+
+#[test]
+fn merge_update_cascades_to_child_rows() {
+    let engine = Engine::new();
+    let mut session = Session::new("demo", "sa");
+    assert!(
+        engine
+            .execute(
+                &mut session,
+                "CREATE TABLE dbo.parent (id INT PRIMARY KEY);
+                 CREATE TABLE dbo.child (
+                     id INT PRIMARY KEY,
+                     parent_id INT NOT NULL,
+                     CONSTRAINT fk_child_parent FOREIGN KEY (parent_id)
+                         REFERENCES dbo.parent (id) ON UPDATE CASCADE
+                 );",
+            )
+            .error
+            .is_none()
+    );
+    assert!(
+        engine
+            .execute(
+                &mut session,
+                "INSERT INTO dbo.parent (id) VALUES (1);
+                 INSERT INTO dbo.child (id, parent_id) VALUES (10, 1);",
+            )
+            .error
+            .is_none()
+    );
+
+    let outcome = engine.execute(
+        &mut session,
+        "MERGE INTO dbo.parent AS t
+         USING (VALUES (1, 2)) AS s (old_id, new_id)
+         ON t.id = s.old_id
+         WHEN MATCHED THEN UPDATE SET t.id = s.new_id;",
+    );
+    assert!(outcome.error.is_none(), "merge failed: {:?}", outcome.error);
+
+    let rows = engine
+        .execute(
+            &mut session,
+            "SELECT parent_id FROM dbo.child WHERE id = 10",
+        )
+        .result_sets[0]
+        .rows
+        .clone();
+    assert_eq!(rows, vec![vec![SqlValue::Int(2)]]);
+}
