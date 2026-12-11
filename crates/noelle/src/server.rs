@@ -123,10 +123,13 @@ fn tls_config(
 ) -> anyhow::Result<RustlsConfig> {
     // TLS 1.2 only: TDS 7.x wraps the handshake in PRELOGIN packets, and TLS
     // 1.3 emits post-handshake session tickets outside that window.
-    let config = RustlsConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+    let mut config = RustlsConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
         .with_no_client_auth()
         .with_single_cert(certificates, key)
         .context("invalid TLS certificate or key")?;
+    // TDS 8.0 strict clients start TLS before any TDS packet and offer this
+    // ALPN token; 7.x clients ignore ALPN.
+    config.alpn_protocols = vec![b"tds/8.0".to_vec()];
     Ok(config)
 }
 

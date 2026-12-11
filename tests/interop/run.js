@@ -1,5 +1,6 @@
-// Drives noelle with a real TDS client (tedious 19, TDS 7.4, encryption on,
-// trustServerCertificate).
+// Drives noelle with a real TDS client (tedious 19): once with classic
+// TDS 7.4 + PRELOGIN-negotiated TLS, once with TDS 8.0 strict (TLS starts
+// before PRELOGIN, ALPN "tds/8.0").
 //
 //   noelle serve --port 1433 &
 //   NOELLE_PORT=1433 node tests/interop/run.js
@@ -9,6 +10,11 @@
 // wire, not to assert SQL semantics.
 
 const path = require("node:path");
+
+// TDS 8.0 strict always validates the server certificate from the socket, so
+// a self-signed test certificate needs this. Classic 7.4 mode uses
+// trustServerCertificate and does not depend on it.
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 
 function loadTedious() {
   const candidates = [
@@ -38,25 +44,22 @@ const port = Number(process.env.NOELLE_PORT || "1433");
 const host = process.env.NOELLE_HOST || "127.0.0.1";
 const database = process.env.NOELLE_DATABASE || "demo";
 
-const config = {
-  server: host,
-  authentication: {
-    type: "default",
-    options: {
-      userName: process.env.NOELLE_USER || "sa",
-      password: process.env.NOELLE_PASSWORD || "not-used",
-    },
-  },
+const authentication = {
+  type: "default",
   options: {
-    port,
-    database,
-    encrypt: true,
-    trustServerCertificate: true,
-    rowCollectionOnRequestCompletion: true,
-    debug: process.env.NOELLE_DEBUG
-      ? { packet: true, data: true, payload: true, token: true, log: true }
-      : undefined,
+    userName: process.env.NOELLE_USER || "sa",
+    password: process.env.NOELLE_PASSWORD || "not-used",
   },
+};
+
+const baseOptions = {
+  port,
+  database,
+  trustServerCertificate: true,
+  rowCollectionOnRequestCompletion: true,
+  debug: process.env.NOELLE_DEBUG
+    ? { packet: true, data: true, payload: true, token: true, log: true }
+    : undefined,
 };
 
 const statements = [
@@ -66,39 +69,77 @@ const statements = [
   "SELECT 1 / 0",
 ];
 
-const connection = new tedious.Connection(config);
+const modes = [
+  { name: "tds7.4", encrypt: true },
+  { name: "tds8.0-strict", encrypt: "strict" },
+];
 
-connection.on("error", (error) => {
-  console.error("CONNECTION ERROR:", error.message);
-  process.exit(2);
-});
+let modeIndex = 0;
+let exitCode = 0;
 
-let index = 0;
-function runNext() {
-  if (index >= statements.length) {
-    connection.close();
-    console.log("OK");
-    process.exit(0);
+function runMode() {
+  if (modeIndex >= modes.length) {
+    console.log(exitCode === 0 ? "OK" : "FAILED");
+    process.exit(exitCode);
   }
-  const sql = statements[index++];
-  const request = new tedious.Request(sql, (error, rowCount, rows) => {
-    if (error) {
-      console.log(`SQL ERROR ${error.number}: ${error.message}`);
-    } else {
-      console.log(`ROWS ${rowCount}: ${JSON.stringify(rows)}`);
+  const mode = modes[modeIndex++];
+  console.log(`--- ${mode.name} ---`);
+
+  const connection = new tedious.Connection({
+    server: host,
+    authentication,
+    options: { ...baseOptions, encrypt: mode.encrypt },
+  });
+  let index = 0;
+  let movedOn = false;
+
+  const nextMode = () => {
+    if (movedOn) {
+      return;
     }
+    movedOn = true;
+    connection.close();
+    runMode();
+  };
+
+  connection.on("error", (error) => {
+    console.error(`${mode.name} CONNECTION ERROR:`, error.message);
+    exitCode = 2;
+    nextMode();
+  });
+
+  connection.on("connect", (error) => {
+    if (error) {
+      console.error(`${mode.name} CONNECT FAILED:`, error.message);
+      exitCode = 3;
+      nextMode();
+      return;
+    }
+    const alpn = connection.socket?.alpnProtocol ?? "-";
+    console.log(
+      `CONNECTED ${mode.name} tds=${connection.tdsVersion} alpn=${alpn}`,
+    );
     runNext();
   });
-  connection.execSqlBatch(request);
+
+  function runNext() {
+    if (index >= statements.length) {
+      nextMode();
+      return;
+    }
+    const sql = statements[index++];
+    const request = new tedious.Request(sql, (error, rowCount, rows) => {
+      if (error) {
+        console.log(`SQL ERROR ${error.number}: ${error.message}`);
+      } else {
+        console.log(`ROWS ${rowCount}: ${JSON.stringify(rows)}`);
+      }
+      runNext();
+    });
+    connection.execSqlBatch(request);
+  }
+
+  connection.connect();
 }
 
-connection.on("connect", (error) => {
-  if (error) {
-    console.error("CONNECT FAILED:", error.message);
-    process.exit(3);
-  }
-  require("node:fs").writeSync(1, `CONNECTED tds=${connection.tdsVersion}\n`);
-  runNext();
-});
-
-connection.connect();
+runMode();

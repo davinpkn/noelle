@@ -19,7 +19,7 @@ the first suites), **no** (out of scope).
 | Any credentials accepted; integrated auth refused with 18456 | now |
 | Attention acknowledgement | now |
 | MARS | no |
-| TDS 8.0 strict | no |
+| TDS 8.0 strict | now | TLS starts before PRELOGIN, with ALPN `tds/8.0`; the client must trust the server certificate (`trustServerCertificate` does not apply in strict mode) |
 | Transaction-manager packets (`BEGIN`/`COMMIT`/`ROLLBACK` from a driver) | now |
 | Bulk copy, server cursors | no |
 

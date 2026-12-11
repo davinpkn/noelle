@@ -133,12 +133,21 @@ wire are authoritative for binding.
 Other ProcIDs (`sp_prepare`, `sp_execute`, cursor procedures) are reported as
 unsupported (Msg 51000) rather than mis-executed.
 
+## TDS 8.0 strict
+
+A strict client sends a TLS `ClientHello` before any TDS packet. The first
+byte on the socket is therefore `0x16` (a TLS handshake record) rather than a
+TDS packet type. noelle peeks that byte, accepts TLS 1.2 with the ALPN token
+`tds/8.0`, and then reads `PRELOGIN` and `LOGIN7` inside the TLS stream. There
+is no second handshake. `trustServerCertificate` is a TDS 7.x option: a strict
+client always validates the certificate on the socket, so a self-signed test
+certificate must be trusted or validation disabled in the client.
+
 ## Not implemented
 
 | Feature | Behaviour |
 | --- | --- |
 | MARS | prelogin answers MARS off |
-| TDS 8.0 strict | not negotiated; a TLS-first client is rejected |
 | Integrated auth | 18456 |
 | Bulk copy | Msg 51000 |
 | Server cursors / `sp_cursor*` | Msg 51000 |

@@ -19,11 +19,67 @@ use tracing::{debug, info, warn};
 
 use crate::server::{self, Shared};
 
+/// First byte of a TLS handshake record. A TDS packet starts with its type
+/// instead, so this distinguishes TDS 8.0 strict from TDS 7.x at accept time.
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+
 /// Drives one connection to completion.
 pub(crate) async fn handle(stream: TcpStream, shared: Arc<Shared>) -> anyhow::Result<()> {
     let peer = stream.peer_addr().ok();
-    let mut messages = MessageStream::new(stream);
+    let mut first = [0_u8; 1];
+    let read = stream
+        .peek(&mut first)
+        .await
+        .context("failed to peek the first byte")?;
+    if read == 1 && first[0] == TLS_HANDSHAKE_RECORD {
+        // TDS 8.0 strict: the client starts TLS before sending anything, so
+        // PRELOGIN and LOGIN7 arrive inside the TLS stream and there is no
+        // second handshake to negotiate.
+        debug!(?peer, "TDS 8.0 strict: TLS starts before PRELOGIN");
+        let acceptor = server::acceptor(&shared.tls);
+        let tls = acceptor
+            .accept(stream)
+            .await
+            .context("TLS handshake failed (TDS 8.0 strict)")?;
+        let mut messages = MessageStream::new(tls);
+        let request = read_prelogin(&mut messages, peer).await?;
+        if request.encryption.encrypts_session() {
+            debug!(
+                ?peer,
+                "TDS 8.0 client requested encryption inside TLS; the stream is already encrypted"
+            );
+        }
+        return run_session(messages, shared, peer).await;
+    }
 
+    let mut messages = MessageStream::new(stream);
+    let request = read_prelogin(&mut messages, peer).await?;
+
+    if request.encryption.encrypts_session() {
+        let framed = PreloginFramed::new(messages.into_inner());
+        let acceptor = server::acceptor(&shared.tls);
+        let mut tls = acceptor
+            .accept(framed)
+            .await
+            .context("TLS handshake failed")?;
+        // Handshake finished: TDS packets now travel as ordinary TLS records.
+        tls.get_mut().0.set_passthrough();
+        run_session(MessageStream::new(tls), shared, peer).await
+    } else {
+        debug!(?peer, "session is unencrypted (client asked for no TLS)");
+        run_session(MessageStream::new(messages.into_inner()), shared, peer).await
+    }
+}
+
+/// Reads PRELOGIN, parses it and answers it. Shared by the 7.x path (where
+/// the response may trigger a nested TLS handshake) and the 8.0 strict path.
+async fn read_prelogin<S>(
+    messages: &mut MessageStream<S>,
+    peer: Option<std::net::SocketAddr>,
+) -> anyhow::Result<PreloginRequest>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let prelogin_message = messages
         .read_typed_message()
         .await?
@@ -45,21 +101,7 @@ pub(crate) async fn handle(stream: TcpStream, shared: Arc<Shared>) -> anyhow::Re
     messages
         .write_typed_message(PacketType::Prelogin, &response)
         .await?;
-
-    if request.encryption.encrypts_session() {
-        let framed = PreloginFramed::new(messages.into_inner());
-        let acceptor = server::acceptor(&shared.tls);
-        let mut tls = acceptor
-            .accept(framed)
-            .await
-            .context("TLS handshake failed")?;
-        // Handshake finished: TDS packets now travel as ordinary TLS records.
-        tls.get_mut().0.set_passthrough();
-        run_session(MessageStream::new(tls), shared, peer).await
-    } else {
-        debug!(?peer, "session is unencrypted (client asked for no TLS)");
-        run_session(MessageStream::new(messages.into_inner()), shared, peer).await
-    }
+    Ok(request)
 }
 
 async fn run_session<S>(

@@ -26,6 +26,7 @@ procedures, views, triggers, temp tables, and concurrent transactions in memory.
 | Area | State |
 | --- | --- |
 | PRELOGIN / TLS 1.2 / LOGIN7, SQL batches, RPC (`sp_executesql`, procedures), ATTENTION | works with `tedious` (TDS 7.4) |
+| TDS 8.0 strict (TLS before PRELOGIN, ALPN `tds/8.0`) | works with `tedious` in strict mode |
 | Queries: joins, `APPLY`, subqueries, CTEs, window functions (`ROWS`/`RANGE` frames), `PIVOT`/`UNPIVOT`, `FOR XML`/`FOR JSON`, `OPENJSON` | works |
 | `INSERT`/`UPDATE`/`DELETE`/`MERGE`/`TRUNCATE` with `OUTPUT`, identity, `CHECK`/`FOREIGN KEY` constraints (including `ON DELETE`/`ON UPDATE CASCADE`), and `AFTER`/`INSTEAD OF` triggers | works |
 | Procedures, functions (single- and multi-statement), cursors, table variables, temp tables, sequences, `TRY/CATCH`, dynamic SQL | works |

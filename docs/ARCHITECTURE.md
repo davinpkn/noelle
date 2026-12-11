@@ -232,6 +232,6 @@ uses. It runs against a `noelle serve` on a free port.
 
 - A cost-based optimiser or a physical storage format. The access paths above
   are fixed rules, not a planner.
-- TDS 8.0 strict, MARS, API cursors, bulk copy.
+- MARS, API cursors, bulk copy.
 - A hardened security boundary. Authentication is "accept anything" by design;
   the server binds to localhost by default.
