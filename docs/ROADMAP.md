@@ -47,8 +47,8 @@ test suites quickly, without a SQL Server container, on both `x86_64` and
 
 - Load a SQL Server `.bak` backup directly instead of a schema script exported
   from one.
-- `MERGE`, sequences, and the remaining "no" rows in `docs/COMPATIBILITY.md` as
-  workloads require them.
+- The remaining "no" rows in `docs/COMPATIBILITY.md` (synonyms, full-text
+  search, `geometry`, `sql_variant`) as workloads require them.
 
 ## Cross-cutting
 

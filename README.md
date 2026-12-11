@@ -26,10 +26,10 @@ procedures, views, triggers, temp tables, and concurrent transactions in memory.
 | Area | State |
 | --- | --- |
 | PRELOGIN / TLS 1.2 / LOGIN7, SQL batches, RPC (`sp_executesql`, procedures), ATTENTION | works with `tedious` (TDS 7.4) |
-| Queries: joins, `APPLY`, subqueries, CTEs, window functions, `PIVOT`, `FOR XML`/`FOR JSON`, `OPENJSON` | works |
-| `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE` with `OUTPUT`, identity, constraints, triggers (`MERGE` is not supported) | works |
-| Procedures, functions, cursors, table variables, temp tables, `TRY/CATCH`, dynamic SQL | works |
-| Transactions, savepoints, lock-based `READ COMMITTED` across sessions, deadlocks (1205), `LOCK_TIMEOUT` (1222) | works (row, table, and application locks with before-image rollback) |
+| Queries: joins, `APPLY`, subqueries, CTEs, window functions (`ROWS`/`RANGE` frames), `PIVOT`/`UNPIVOT`, `FOR XML`/`FOR JSON`, `OPENJSON` | works |
+| `INSERT`/`UPDATE`/`DELETE`/`MERGE`/`TRUNCATE` with `OUTPUT`, identity, `CHECK`/`FOREIGN KEY` constraints (including `ON DELETE`/`ON UPDATE CASCADE`), and `AFTER`/`INSTEAD OF` triggers | works |
+| Procedures, functions (single- and multi-statement), cursors, table variables, temp tables, sequences, `TRY/CATCH`, dynamic SQL | works |
+| Transactions, savepoints, lock-based `READ COMMITTED` across sessions, `SNAPSHOT`/`READ_COMMITTED_SNAPSHOT`, deadlocks (1205), `LOCK_TIMEOUT` (1222) | works (row, table, and application locks with before-image rollback) |
 | Loading a `.bak` backup directly | not yet; load an exported `.sql` schema script with `--schema` |
 
 See [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) for the precise matrix and
