@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use noelle_types::{Collation, Column, MAX_LENGTH, ResultSet, SqlType, SqlValue};
 use rust_decimal::Decimal;
 use uuid::Uuid;
@@ -458,6 +458,11 @@ pub(crate) fn eval_row(
 /// positions.
 type SeekIndex = HashMap<String, Vec<usize>>;
 
+/// A hash index on an equality column, with each bucket ordered by a second
+/// date/time column so a correlated `col = ? AND dt BETWEEN ? AND ?` can
+/// binary-search its slice instead of scanning the bucket.
+type RangeSeekIndex = HashMap<String, Vec<(i64, usize)>>;
+
 /// Which rows of a table a read can reach.
 type RowFilter<'a> = dyn Fn(&[SqlValue]) -> bool + 'a;
 
@@ -483,6 +488,9 @@ struct QueryExecutor<'a> {
     /// cannot change while a statement runs, so they stay valid until it ends;
     /// a correlated subquery re-run per outer row reuses them.
     seek_indexes: std::cell::RefCell<HashMap<(String, usize), Rc<SeekIndex>>>,
+    /// Range indexes built for equality-plus-date-range seeks, keyed by the
+    /// table and its two columns. Like `seek_indexes`, they last one statement.
+    range_indexes: std::cell::RefCell<HashMap<(String, usize, usize), Rc<RangeSeekIndex>>>,
     /// Results of subqueries that do not depend on an outer row, keyed by
     /// the subquery's address and checked against the query itself (an
     /// address can be reused by a clone); `None` marks a correlated one.
@@ -497,6 +505,7 @@ impl<'a> QueryExecutor<'a> {
         Self {
             database,
             seek_indexes: std::cell::RefCell::new(HashMap::new()),
+            range_indexes: std::cell::RefCell::new(HashMap::new()),
             subqueries: std::cell::RefCell::new(HashMap::new()),
             semi_joins: std::cell::RefCell::new(HashMap::new()),
         }
@@ -1608,6 +1617,9 @@ impl<'a> QueryExecutor<'a> {
                 let Some(key) = join_key_value(&value) else {
                     return Some(Vec::new());
                 };
+                if let Some(rows) = self.range_seek(ctx, qualifier, table, index, &key) {
+                    return Some(rows);
+                }
                 let index = self.seek_index(table, index);
                 return Some(
                     index
@@ -1625,6 +1637,96 @@ impl<'a> QueryExecutor<'a> {
         None
     }
 
+    /// The rows of an equality bucket that also pass a `BETWEEN` on a second
+    /// date/time column, when the statement has one whose bounds do not
+    /// depend on this `FROM`. The bucket is ordered on that column, so the
+    /// slice is found with two binary searches instead of scanning every row
+    /// of the crew. The full predicate still runs afterwards.
+    fn range_seek(
+        &self,
+        ctx: &Ctx<'_>,
+        qualifier: &str,
+        table: &crate::catalog::Table,
+        equality: usize,
+        key: &str,
+    ) -> Option<Vec<Vec<SqlValue>>> {
+        let filters = ctx.filters.as_ref()?;
+        for conjunct in filters.iter() {
+            let Expr::Between {
+                expr,
+                negated: false,
+                low,
+                high,
+            } = conjunct
+            else {
+                continue;
+            };
+            let Some(column) = self.seek_column(qualifier, table, expr) else {
+                continue;
+            };
+            if column == equality || !Self::is_datetime_column(table, column) {
+                continue;
+            }
+            if !self.independent_of_from(ctx, low) || !self.independent_of_from(ctx, high) {
+                continue;
+            }
+            let (Ok(low), Ok(high)) = (self.eval(ctx, low), self.eval(ctx, high)) else {
+                continue;
+            };
+            let (Some(low), Some(high)) = (
+                Self::datetime_sort_key(&low, table, column),
+                Self::datetime_sort_key(&high, table, column),
+            ) else {
+                continue;
+            };
+            let index = self.range_index(table, equality, column);
+            let Some(bucket) = index.get(key) else {
+                return Some(Vec::new());
+            };
+            let start = bucket.partition_point(|(value, _)| *value < low);
+            let end = bucket.partition_point(|(value, _)| *value <= high);
+            return Some(
+                bucket[start..end]
+                    .iter()
+                    .map(|(_, position)| table.rows[*position].clone())
+                    .collect(),
+            );
+        }
+        None
+    }
+
+    fn range_index(
+        &self,
+        table: &crate::catalog::Table,
+        equality: usize,
+        column: usize,
+    ) -> Rc<RangeSeekIndex> {
+        let key = (table.qualified_name(), equality, column);
+        if let Some(index) = self.range_indexes.borrow().get(&key) {
+            return Rc::clone(index);
+        }
+        let mut index: RangeSeekIndex = HashMap::new();
+        for (position, row) in table.rows.iter().enumerate() {
+            let Some(equality_key) = join_key_value(&row[equality]) else {
+                continue;
+            };
+            let Some(value) = Self::datetime_sort_key(&row[column], table, column) else {
+                continue;
+            };
+            index
+                .entry(equality_key)
+                .or_default()
+                .push((value, position));
+        }
+        for bucket in index.values_mut() {
+            bucket.sort_unstable_by_key(|(value, _)| *value);
+        }
+        let index = Rc::new(index);
+        self.range_indexes
+            .borrow_mut()
+            .insert(key, Rc::clone(&index));
+        index
+    }
     /// The position of the column `expr` names in `table`, when `expr` is a
     /// reference to it under `qualifier` or unqualified.
     fn seek_column(
@@ -1664,10 +1766,46 @@ impl<'a> QueryExecutor<'a> {
             Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Convert { expr, .. } => {
                 self.independent_of_from(ctx, expr)
             }
+            // A bound like `DATEADD(DAY, -3, outer.dtjornada)` is as
+            // independent as the columns it reads.
+            Expr::Function { args, .. } => args
+                .iter()
+                .all(|argument| self.independent_of_from(ctx, argument)),
             _ => false,
         }
     }
 
+    fn is_datetime_column(table: &crate::catalog::Table, column: usize) -> bool {
+        matches!(
+            table.columns[column].data_type,
+            SqlType::Date
+                | SqlType::Time { .. }
+                | SqlType::DateTime
+                | SqlType::DateTime2 { .. }
+                | SqlType::SmallDateTime
+        )
+    }
+
+    /// An orderable key for a date/time value: microseconds since the epoch (or
+    /// since midnight for `time`). The display strings `value_key` builds are not
+    /// safe to sort when fractional seconds are printed with a variable width.
+    fn datetime_sort_key(
+        value: &SqlValue,
+        table: &crate::catalog::Table,
+        column: usize,
+    ) -> Option<i64> {
+        if !Self::is_datetime_column(table, column) {
+            return None;
+        }
+        match value {
+            SqlValue::Time(time) => Some(
+                i64::from(time.num_seconds_from_midnight()) * 1_000_000
+                    + i64::from(time.nanosecond() / 1_000),
+            ),
+            other => crate::datetime::timestamp(other)
+                .map(|timestamp| timestamp.and_utc().timestamp_micros()),
+        }
+    }
     fn seek_index(&self, table: &crate::catalog::Table, column: usize) -> Rc<SeekIndex> {
         let key = (table.qualified_name(), column);
         if let Some(index) = self.seek_indexes.borrow().get(&key) {
@@ -2176,11 +2314,25 @@ impl<'a> QueryExecutor<'a> {
     ) -> Result<Relation, EngineError> {
         let fields = combined_fields(&left, &right);
         let keep_left = matches!(kind, JoinKind::Left | JoinKind::Full);
-        if matches!(kind, JoinKind::Inner | JoinKind::Left)
-            && let Some(keys) = equi_join_keys(constraint, &left, &right)
-        {
+        if let Some(keys) = equi_join_keys(constraint, &left, &right) {
             let matches = self.hash_join(ctx, &left, &right, constraint, &keys)?;
-            let rows = assemble_join(left.rows, &right, matches, keep_left);
+            let mut matched_right = vec![false; right.rows.len()];
+            for found in &matches {
+                for right_index in found {
+                    if let Some(matched) = matched_right.get_mut(*right_index) {
+                        *matched = true;
+                    }
+                }
+            }
+            let left_width = left.fields.len();
+            let mut rows = assemble_join(left.rows, &right, matches, keep_left);
+            if matches!(kind, JoinKind::Right | JoinKind::Full) {
+                for (right_index, right_row) in right.rows.iter().enumerate() {
+                    if !matched_right[right_index] {
+                        rows.push(combined_row(&null_row(left_width), right_row));
+                    }
+                }
+            }
             return Ok(Relation {
                 names: NameIndex::default(),
                 fields,
@@ -4158,6 +4310,21 @@ impl<'a> QueryExecutor<'a> {
                         .map_or(SqlValue::Null, SqlValue::Int),
                 )
             }
+            "COLUMNPROPERTY" => {
+                let object = int_of(&self.eval(ctx, arg(args, 0)?)?);
+                let column = self.eval(ctx, arg(args, 1)?)?.to_display_string();
+                let property = self.eval(ctx, arg(args, 2)?)?.to_display_string();
+                Ok(object
+                    .and_then(|object_id| {
+                        crate::catalog::metadata::column_property(
+                            self.database,
+                            object_id,
+                            &column,
+                            &property,
+                        )
+                    })
+                    .unwrap_or(SqlValue::Null))
+            }
             "LEN" => {
                 let value = self.eval(ctx, arg(args, 0)?)?;
                 Ok(match value {
@@ -4904,7 +5071,7 @@ impl<'a> QueryExecutor<'a> {
                         .transpose()?
                         .unwrap_or(SqlType::Int),
                     "ERROR_NUMBER" | "ERROR_SEVERITY" | "ERROR_STATE" | "ERROR_LINE" | "DB_ID"
-                    | "OBJECT_ID" => SqlType::Int,
+                    | "OBJECT_ID" | "COLUMNPROPERTY" => SqlType::Int,
                     "COL_LENGTH" | "XACT_STATE" => SqlType::SmallInt,
                     "ERROR_MESSAGE" => SqlType::NVarChar { length: 4000 },
                     "SCHEMA_NAME" | "DB_NAME" | "USER_NAME" | "SUSER_SNAME" | "HOST_NAME" => {
@@ -6226,7 +6393,7 @@ fn for_xml_relation(relation: Relation, for_xml: &ForXml) -> Result<Relation, En
             if value.is_null() {
                 continue;
             }
-            let text = escape_xml(&value.to_display_string());
+            let text = escape_xml(&for_xml_text(value));
             // A column with no name, `*` or `text()` is inlined as text: the
             // `STUFF((SELECT ',' + x … FOR XML PATH('')), 1, 1, '')` idiom.
             if field.name.is_empty()
@@ -6267,6 +6434,38 @@ fn for_xml_relation(relation: Relation, for_xml: &ForXml) -> Result<Relation, En
     })
 }
 
+/// The text `FOR XML` puts in an element for one value. Binary is base64, as
+/// SQL Server renders it (a JPEG in a `varbinary` column comes back as its
+/// base64 padding, not hex).
+fn for_xml_text(value: &SqlValue) -> String {
+    match value {
+        SqlValue::Binary(bytes) => base64_encode(bytes),
+        other => other.to_display_string(),
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        encoded.push(ALPHABET[usize::from(first >> 2)] as char);
+        encoded.push(ALPHABET[usize::from(((first & 0b11) << 4) | (second >> 4))] as char);
+        if chunk.len() > 1 {
+            encoded.push(ALPHABET[usize::from(((second & 0b1111) << 2) | (third >> 6))] as char);
+        } else {
+            encoded.push('=');
+        }
+        if chunk.len() > 2 {
+            encoded.push(ALPHABET[usize::from(third & 0b11_1111)] as char);
+        } else {
+            encoded.push('=');
+        }
+    }
+    encoded
+}
 fn escape_xml(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
@@ -7405,9 +7604,22 @@ pub(crate) fn coerce(value: SqlValue, target: SqlType) -> Result<SqlValue, Engin
             .as_sql_bool()
             .map(SqlValue::Bit)
             .ok_or_else(|| conversion_error(&value, target)),
-        SqlType::Decimal { scale, .. } => numeric_to_decimal(&value)
-            .map(|decimal| SqlValue::Decimal(decimal.round_dp(u32::from(scale))))
-            .ok_or_else(|| conversion_error(&value, target)),
+        SqlType::Decimal { precision, scale } => {
+            let decimal =
+                numeric_to_decimal(&value).ok_or_else(|| conversion_error(&value, target))?;
+            let rounded = decimal.round_dp(u32::from(scale));
+            // numeric(p, s) holds p digits, s of them after the point.
+            let integer_digits = u32::from(precision.saturating_sub(scale));
+            // Beyond 28 integer digits the limit is past what a Decimal can
+            // hold, so no representable value can overflow it.
+            if integer_digits < 29 {
+                let limit = (0..integer_digits).fold(Decimal::ONE, |limit, _| limit * Decimal::TEN);
+                if rounded.abs() >= limit {
+                    return Err(numeric_overflow_error(&value, target));
+                }
+            }
+            Ok(SqlValue::Decimal(rounded))
+        }
         SqlType::Money | SqlType::SmallMoney => numeric_to_decimal(&value)
             .map(|decimal| SqlValue::Money(noelle_types::Money::from_decimal(decimal)))
             .ok_or_else(|| conversion_error(&value, target)),
@@ -8092,6 +8304,27 @@ fn out_of_range_error(source: &str, value: &str, target: SqlType) -> EngineError
     )
 }
 
+/// Msg 8115: the value does not fit the precision of its `numeric`/`decimal`
+/// target. SQL Server reports the source type in the message.
+fn numeric_overflow_error(value: &SqlValue, target: SqlType) -> EngineError {
+    let name = |data_type: SqlType| match data_type {
+        // SQL Server names both `decimal` and `numeric` as "numeric" here,
+        // without the precision.
+        SqlType::Decimal { .. } => "numeric".to_owned(),
+        other => other.display_name().to_owned(),
+    };
+    let source = value.data_type().map_or_else(|| "NULL".to_owned(), name);
+    EngineError::new(
+        8115,
+        16,
+        1,
+        format!(
+            "Arithmetic overflow error converting {source} to data type {}.",
+            name(target)
+        ),
+        1,
+    )
+}
 fn conversion_error(value: &SqlValue, target: SqlType) -> EngineError {
     EngineError::new(
         245,

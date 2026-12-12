@@ -116,6 +116,35 @@ fn xml_nodes_value_split() {
     );
 }
 
+/// `FOR XML PATH('')` renders `varbinary` as base64, not hex: a photo column
+/// read back through the corpus's `STUFF(… FOR XML PATH(''))` idiom must keep
+/// its base64 padding.
+#[test]
+fn for_xml_path_renders_binary_as_base64() {
+    let engine = fixture();
+    let outcome = engine.execute(
+        &mut Session::new("demo", "sa"),
+        "CREATE TABLE dbo.photo (seq int NOT NULL, body varbinary(20) NOT NULL)",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    for (seq, body) in [(1, "FFD8FFE0"), (2, "4142"), (3, "41")] {
+        let outcome = engine.execute(
+            &mut Session::new("demo", "sa"),
+            &format!("INSERT INTO dbo.photo (seq, body) VALUES ({seq}, 0x{body})"),
+        );
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    }
+    let result = run(
+        &engine,
+        "SELECT STUFF((SELECT body FROM photo ORDER BY seq FOR XML PATH('')), 1, 0, '')",
+    );
+    // Each value keeps the element tag its column name gives it; the
+    // corpus strips them with REPLACE. The bytes inside are base64.
+    assert_eq!(
+        result.rows[0][0],
+        SqlValue::String("<body>/9j/4A==</body><body>QUI=</body><body>QQ==</body>".to_owned())
+    );
+}
 /// C14: `FOR XML PATH('')` concatenates the selected values into one string;
 /// a non-empty path wraps each row in that element.
 #[test]

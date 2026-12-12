@@ -4,7 +4,8 @@
 //! with declared types and nullability, identity columns, defaults, keys and
 //! indexes. Rows are stored inline; there is no storage engine behind them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use noelle_types::{Column, SqlType, SqlValue};
 
@@ -146,8 +147,10 @@ pub struct Index {
     pub filter: Option<Expr>,
 }
 
+type UniqueCache = Arc<Mutex<HashMap<String, (usize, HashSet<Vec<String>>)>>>;
+
 /// A table and its rows.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Table {
     pub schema: String,
     pub name: String,
@@ -168,6 +171,32 @@ pub struct Table {
     /// table was created or truncated. `DBCC CHECKIDENT … RESEED n` on an
     /// unused identity makes `n` itself the next value, as SQL Server does.
     identity_used: bool,
+    /// Key tuples of the primary and unique constraints, built from `rows`
+    /// on first use, together with the row count they describe. Appends
+    /// extend the cached sets; any other row mutation clears them. Clones
+    /// share the cache, and the recorded row count makes a stale clone's
+    /// entry miss instead of answering for rows it does not have.
+    unique_cache: UniqueCache,
+}
+
+impl Clone for Table {
+    fn clone(&self) -> Self {
+        Self {
+            schema: self.schema.clone(),
+            name: self.name.clone(),
+            columns: self.columns.clone(),
+            rows: self.rows.clone(),
+            primary_key: self.primary_key.clone(),
+            uniques: self.uniques.clone(),
+            foreign_keys: self.foreign_keys.clone(),
+            checks: self.checks.clone(),
+            indexes: self.indexes.clone(),
+            disabled_constraints: self.disabled_constraints.clone(),
+            identity_next: self.identity_next.clone(),
+            identity_used: self.identity_used,
+            unique_cache: Arc::clone(&self.unique_cache),
+        }
+    }
 }
 
 impl Table {
@@ -190,6 +219,7 @@ impl Table {
             disabled_constraints: BTreeSet::new(),
             identity_next: BTreeMap::new(),
             identity_used: false,
+            unique_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -445,7 +475,118 @@ impl Table {
             "row arity must match the table columns"
         );
         self.rows.push(row);
+        self.invalidate_unique_keys();
     }
+
+    /// Clears the cached key sets after any row mutation other than an
+    /// append. An insert that appends calls [`Self::remember_inserted_keys`].
+    pub fn invalidate_unique_keys(&self) {
+        self.unique_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// The first row of `rows` whose key duplicates an existing row or an
+    /// earlier row of the same statement. `None` also means the key columns
+    /// do not resolve on this table.
+    #[must_use]
+    pub fn duplicate_insert(&self, columns: &[String], rows: &[Vec<SqlValue>]) -> Option<usize> {
+        let indices = self.key_indices(columns)?;
+        let cache_key = key_cache_key(columns);
+        let mut cache = self
+            .unique_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = cache
+            .get(&cache_key)
+            .is_some_and(|(count, _)| *count == self.rows.len());
+        if !current {
+            let rebuilt: HashSet<Vec<String>> = self
+                .rows
+                .iter()
+                .map(|row| key_tuple(row, &indices))
+                .collect();
+            let entry = cache.entry(cache_key.clone()).or_default();
+            *entry = (self.rows.len(), rebuilt);
+        }
+        let seen = &cache[&cache_key].1;
+        let mut fresh = HashSet::with_capacity(rows.len());
+        for (position, row) in rows.iter().enumerate() {
+            let key = key_tuple(row, &indices);
+            if seen.contains(&key) || !fresh.insert(key) {
+                return Some(position);
+            }
+        }
+        None
+    }
+
+    /// Adds the keys of rows that were appended to `rows`. Call it only after
+    /// the rows are part of the table; an entry that describes a different
+    /// row count is dropped and the next check rebuilds it from the rows.
+    pub fn remember_inserted_keys(&self, rows: &[Vec<SqlValue>]) {
+        if rows.is_empty() {
+            return;
+        }
+        let mut constraints: Vec<&[String]> = Vec::new();
+        if let Some(primary) = &self.primary_key {
+            constraints.push(primary.columns.as_slice());
+        }
+        constraints.extend(self.uniques.iter().map(|unique| unique.columns.as_slice()));
+        let mut cache = self
+            .unique_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let before = self.rows.len() - rows.len();
+        let mut stale = Vec::new();
+        for columns in constraints {
+            let Some(indices) = self.key_indices(columns) else {
+                continue;
+            };
+            let key = key_cache_key(columns);
+            let tuples: Vec<Vec<String>> =
+                rows.iter().map(|row| key_tuple(row, &indices)).collect();
+            match cache.get_mut(&key) {
+                Some((count, seen)) if *count == before => {
+                    for tuple in tuples {
+                        seen.insert(tuple);
+                    }
+                    *count = self.rows.len();
+                }
+                // The live catalog already recorded this append; the
+                // committed copy catches up to the same count.
+                Some((count, seen)) if *count == self.rows.len() => {
+                    if !tuples.iter().all(|tuple| seen.contains(tuple)) {
+                        stale.push(key);
+                    }
+                }
+                Some(_) => stale.push(key),
+                None => {}
+            }
+        }
+        for key in stale {
+            cache.remove(&key);
+        }
+    }
+
+    fn key_indices(&self, columns: &[String]) -> Option<Vec<usize>> {
+        columns.iter().map(|name| self.column_index(name)).collect()
+    }
+}
+
+fn key_cache_key(columns: &[String]) -> String {
+    columns
+        .iter()
+        .map(|column| column.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("\u{1f}")
+}
+
+fn key_tuple(row: &[SqlValue], indices: &[usize]) -> Vec<String> {
+    indices
+        .iter()
+        .map(|index| crate::relational::value_key(&row[*index]))
+        .collect()
 }
 
 /// Case-insensitive key for a constraint name.

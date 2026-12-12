@@ -2895,6 +2895,7 @@ impl Engine {
                 }
             };
             table.rows.extend(mutation.inserted.iter().cloned());
+            table.remember_inserted_keys(&mutation.inserted);
             self.record_last_identity(session, &insert.table, &mutation.inserted);
             session.store_scoped_table(kind, &insert.table, table);
             self.finish_mutation(session, outcome, mutation.affected, mutation.output);
@@ -2908,13 +2909,38 @@ impl Engine {
             let attempted = self.build_instead_of_insert_rows(session, &target_table, insert)?;
             self.fire_triggers_for_table(
                 session,
-                &target_table,
+                &target_table.schema,
+                &target_table.columns,
                 &instead_triggers,
                 &attempted,
                 &[],
                 &std::collections::BTreeSet::new(),
             )?;
-            self.finish_mutation(session, outcome, attempted.len(), None);
+            // `OUTPUT INSERTED…` still describes the statement's own rows
+            // when an INSTEAD OF trigger performs the write, so the caller
+            // (TypeORM captures keys through `OUTPUT … INTO @table`) sees
+            // them. The catalog borrow ends before the statement finishes.
+            let output = {
+                let catalog = self.catalog();
+                match catalog.database(&session.database) {
+                    Some(database) => self.output_for_insert(
+                        session,
+                        database,
+                        &target_table,
+                        &insert.output,
+                        &attempted,
+                    )?,
+                    None => None,
+                }
+            };
+            if let Some(target) = &insert.output_into {
+                if let Some(output) = output {
+                    self.store_output_into(session, target, output)?;
+                }
+                self.finish_mutation(session, outcome, attempted.len(), None);
+            } else {
+                self.finish_mutation(session, outcome, attempted.len(), output);
+            }
             return Ok(());
         }
 
@@ -2928,30 +2954,58 @@ impl Engine {
         }
         let mutation = self.with_write(session, |catalog, session| {
             let database = catalog
-                .database(&database_name)
+                .database_mut(&database_name)
                 .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
             if session.isolation_level() == 5 && !database.allow_snapshot_isolation {
                 return Err(EngineError::snapshot_not_allowed(&database_name, 1));
             }
-            let mut table = database
-                .table(&insert.table)
-                .cloned()
+            // Take the table out instead of cloning every row: a loop of
+            // single-row inserts is otherwise quadratic. It goes back whatever
+            // happens; a failed insert may consume identity values, as SQL
+            // Server's does.
+            let key = database
+                .object_key(&insert.table)
                 .ok_or_else(|| EngineError::invalid_object(&insert.table, 1))?;
-            let mutation = {
+            let stored = database
+                .tables
+                .remove(&key)
+                .ok_or_else(|| EngineError::invalid_object(&insert.table, 1))?;
+            let mut table = match Arc::try_unwrap(stored) {
+                Ok(table) => table,
+                Err(shared) => (*shared).clone(),
+            };
+            // A self-referencing FK is validated against the catalog, which
+            // must still hold the table; that rare case keeps a copy in place.
+            let bare = |name: &str| name.rsplit('.').next().unwrap_or(name).to_owned();
+            let self_referenced = table
+                .foreign_keys
+                .iter()
+                .any(|fk| normalize(&bare(&fk.referenced_table)) == normalize(&bare(&table.name)));
+            if self_referenced {
+                database.tables.insert(key.clone(), Arc::new(table.clone()));
+            }
+            let outcome = (|| {
+                let database = catalog
+                    .database(&database_name)
+                    .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
                 let resolver = Resolver {
                     catalog: Some(catalog),
                     temp: Some(&session.temp_tables),
                     database: &session.database,
                 };
-                self.apply_insert(session, database, &mut table, &resolver, insert)?
-            };
-            self.lock_write(session, &table, &mutation.deleted, &mutation.inserted)?;
-            table.rows.extend(mutation.inserted.iter().cloned());
+                let mutation =
+                    self.apply_insert(session, database, &mut table, &resolver, insert)?;
+                self.lock_write(session, &table, &mutation.deleted, &mutation.inserted)?;
+                table.rows.extend(mutation.inserted.iter().cloned());
+                table.remember_inserted_keys(&mutation.inserted);
+                Ok::<_, EngineError>(mutation)
+            })();
             catalog
                 .database_mut(&database_name)
                 .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?
-                .insert_table(table);
-            Ok(mutation)
+                .tables
+                .insert(key, Arc::new(table));
+            outcome
         })?;
         session.touch_table(&insert.table);
         self.record_last_identity(session, &insert.table, &mutation.inserted);
@@ -3382,6 +3436,7 @@ impl Engine {
                 self.apply_update(session, database, &mut table, &resolver, update)?
             };
             table.rows.clone_from(&mutation.rows);
+            table.invalidate_unique_keys();
             session.store_scoped_table(kind, &target, table);
             self.finish_mutation(session, outcome, mutation.affected, mutation.output);
             return Ok(());
@@ -3399,7 +3454,8 @@ impl Engine {
                 .collect();
             self.fire_triggers_for_table(
                 session,
-                &target_table,
+                &target_table.schema,
+                &target_table.columns,
                 &instead_triggers,
                 &inserted,
                 &deleted,
@@ -3466,6 +3522,7 @@ impl Engine {
             self.lock_write(session, &table, &mutation.deleted, &mutation.inserted)?;
             self.check_snapshot_write_conflict(session, &table, &mutation.deleted)?;
             table.rows.clone_from(&mutation.rows);
+            table.invalidate_unique_keys();
             catalog
                 .database_mut(&database_name)
                 .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?
@@ -3877,6 +3934,7 @@ impl Engine {
                 self.apply_delete(session, database, &mut table, &resolver, delete, false)?
             };
             table.rows.clone_from(&mutation.rows);
+            table.invalidate_unique_keys();
             session.store_scoped_table(kind, &delete.table, table);
             self.finish_mutation(session, outcome, mutation.affected, mutation.output);
             return Ok(());
@@ -3889,7 +3947,8 @@ impl Engine {
             let deleted = self.build_instead_of_delete_rows(session, &target_table, delete)?;
             self.fire_triggers_for_table(
                 session,
-                &target_table,
+                &target_table.schema,
+                &target_table.columns,
                 &instead_triggers,
                 &[],
                 &deleted,
@@ -3967,6 +4026,7 @@ impl Engine {
             self.lock_write(session, &table, &mutation.deleted, &mutation.inserted)?;
             self.check_snapshot_write_conflict(session, &table, &mutation.deleted)?;
             table.rows.clone_from(&mutation.rows);
+            table.invalidate_unique_keys();
             catalog
                 .database_mut(&database_name)
                 .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?
@@ -4035,6 +4095,7 @@ impl Engine {
                 self.apply_merge(session, database, &mut table, &resolver, merge, false)
             })?;
             table.rows.clone_from(&result.rows);
+            table.invalidate_unique_keys();
             self.record_last_identity(session, &merge.target, &result.inserted);
             session.store_scoped_table(kind, &merge.target, table);
             if let Some(target) = &merge.output_into {
@@ -4145,6 +4206,7 @@ impl Engine {
             self.lock_write(session, &table, &before_rows, &after_rows)?;
             self.check_snapshot_write_conflict(session, &table, &before_rows)?;
             table.rows.clone_from(&result.rows);
+            table.invalidate_unique_keys();
             catalog
                 .database_mut(&database_name)
                 .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?
@@ -5254,6 +5316,7 @@ impl Engine {
                 .get_mut(&key)
                 .ok_or_else(|| EngineError::invalid_object(&truncate.table, 1))?;
             table.rows.clear();
+            table.invalidate_unique_keys();
             table.reset_identity();
             self.finish_mutation(session, outcome, 0, None);
             return Ok(());
@@ -5278,6 +5341,7 @@ impl Engine {
                 .and_then(|database| database.table_mut(&truncate.table))
                 .ok_or_else(|| EngineError::invalid_object(&truncate.table, 1))?;
             rows.rows.clear();
+            rows.invalidate_unique_keys();
             rows.reset_identity();
             Ok(0usize)
         })?;
@@ -5365,19 +5429,10 @@ impl Engine {
         rows: &[Vec<SqlValue>],
     ) -> Result<(), EngineError> {
         for (constraint, kind) in key_constraints(table) {
-            let Some(columns) = key_columns(table, &constraint.columns) else {
+            let Some(position) = table.duplicate_insert(&constraint.columns, rows) else {
                 continue;
             };
-            let mut seen: HashSet<Vec<String>> = table
-                .rows
-                .iter()
-                .map(|row| key_tuple(row, &columns))
-                .collect();
-            for row in rows {
-                if !seen.insert(key_tuple(row, &columns)) {
-                    return Err(duplicate_key(table, constraint, kind, row));
-                }
-            }
+            return Err(duplicate_key(table, constraint, kind, &rows[position]));
         }
         let existing = table.rows.len();
         let mut all = table.rows.clone();
@@ -6055,6 +6110,7 @@ impl Engine {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut removed = Vec::new();
+                child.invalidate_unique_keys();
                 child.rows.retain(|row| {
                     let matches = keys.iter().any(|key| {
                         child_indices.iter().zip(key).all(|(index, value)| {
@@ -6767,17 +6823,21 @@ impl Engine {
         if triggers.is_empty() {
             return Ok(());
         }
-        let Some(table) = self
+        // Only the column metadata is needed to expose `inserted`/`deleted`;
+        // cloning the table would copy every row on each firing and turn a
+        // row-at-a-time trigger loop into quadratic work.
+        let Some((schema, columns)) = self
             .catalog()
             .database(&session.database)
             .and_then(|database| database.table(table_name))
-            .cloned()
+            .map(|table| (table.schema.clone(), table.columns.clone()))
         else {
             return Ok(());
         };
         self.fire_triggers_for_table(
             session,
-            &table,
+            &schema,
+            &columns,
             triggers,
             inserted,
             deleted,
@@ -6785,10 +6845,12 @@ impl Engine {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fire_triggers_for_table(
         &self,
         session: &mut Session,
-        table: &Table,
+        schema: &str,
+        columns: &[TableColumn],
         triggers: &[Trigger],
         inserted: &[Vec<SqlValue>],
         deleted: &[Vec<SqlValue>],
@@ -6807,8 +6869,8 @@ impl Engine {
             ));
         }
 
-        let inserted_relation = trigger_relation("inserted", table, inserted);
-        let deleted_relation = trigger_relation("deleted", table, deleted);
+        let inserted_relation = trigger_relation("inserted", schema, columns, inserted);
+        let deleted_relation = trigger_relation("deleted", schema, columns, deleted);
         let previous_inserted = session
             .trigger_tables
             .insert("inserted".to_owned(), inserted_relation);
@@ -7782,9 +7844,9 @@ impl Engine {
                 .as_sql_bool()
                 .map(SqlValue::Bit)
                 .ok_or_else(|| conversion_error(&value, target)),
-            SqlType::Decimal { scale, .. } => numeric_to_decimal(&value)
-                .map(|decimal| SqlValue::Decimal(decimal.round_dp(u32::from(scale))))
-                .ok_or_else(|| conversion_error(&value, target)),
+            // `numeric(p, s)` also has to fit its precision; that check lives
+            // with the other coercions.
+            SqlType::Decimal { .. } => relational::coerce(value, target),
             SqlType::Money | SqlType::SmallMoney => numeric_to_decimal(&value)
                 .map(|decimal| SqlValue::Money(noelle_types::Money::from_decimal(decimal)))
                 .ok_or_else(|| conversion_error(&value, target)),
@@ -7953,8 +8015,13 @@ const MAX_TRIGGER_NESTING: usize = 32;
 /// affected row, which is the documented arbitrary row.
 /// The `inserted` or `deleted` table a trigger sees: every row the firing
 /// statement affected, as SQL Server passes them.
-fn trigger_relation(name: &str, table: &Table, rows: &[Vec<SqlValue>]) -> Table {
-    let mut relation = Table::new(table.schema.clone(), name, table.columns.clone());
+fn trigger_relation(
+    name: &str,
+    schema: &str,
+    columns: &[TableColumn],
+    rows: &[Vec<SqlValue>],
+) -> Table {
+    let mut relation = Table::new(schema.to_owned(), name, columns.to_vec());
     relation.rows = rows.to_vec();
     relation
 }

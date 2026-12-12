@@ -17,11 +17,13 @@ pub fn source(database: &Database, name: &str) -> Option<Table> {
     match database.object_key(name)?.as_str() {
         "sys.tables" => Some(tables(database)),
         "sys.all_objects" => Some(all_objects(database)),
+        "sys.all_columns" => Some(all_columns(database)),
         "sys.dm_exec_procedure_stats" => Some(procedure_stats(database)),
         "sys.dm_exec_requests" => Some(exec_requests(database)),
         "sys.dm_exec_sessions" => Some(exec_sessions(database)),
         "sys.views" => Some(views(database)),
         "sys.indexes" => Some(indexes(database)),
+        "sys.index_columns" => Some(index_columns(database)),
         "sys.database_files" => Some(database_files(database)),
         "sys.identity_columns" => Some(identity_columns(database)),
         "sys.default_constraints" => Some(default_constraints(database)),
@@ -154,6 +156,59 @@ fn all_objects(database: &Database) -> Table {
             SqlValue::Int(1),
         ]);
         next = next.saturating_add(1);
+    }
+    table
+}
+
+/// A synthetic `sys.all_columns`.
+///
+/// The view is T-SQL's usual tally-table source:
+/// `SELECT TOP (10000) … FROM sys.all_columns a CROSS JOIN sys.all_columns b`.
+/// A real instance has more than 10,000 rows, but noelle materialises cross
+/// joins, so a faithful row count would build a 100-million-row intermediate.
+/// One hundred rows make the self-cross product exactly the 10,000 rows the
+/// tally pattern asks for.
+fn all_columns(_database: &Database) -> Table {
+    let mut table = Table::new(
+        "sys",
+        "all_columns",
+        vec![
+            TableColumn::not_null("object_id", SqlType::Int),
+            TableColumn::not_null("name", sysname()),
+            TableColumn::not_null("column_id", SqlType::Int),
+            TableColumn::not_null("system_type_id", SqlType::TinyInt),
+            TableColumn::not_null("user_type_id", SqlType::Int),
+            TableColumn::not_null("max_length", SqlType::SmallInt),
+            TableColumn::not_null("precision", SqlType::TinyInt),
+            TableColumn::not_null("scale", SqlType::TinyInt),
+            TableColumn::not_null("is_nullable", SqlType::Bit),
+            TableColumn::not_null("is_identity", SqlType::Bit),
+            TableColumn::not_null("is_computed", SqlType::Bit),
+            TableColumn::not_null("default_object_id", SqlType::Int),
+            TableColumn::not_null(
+                "generated_always_type_desc",
+                SqlType::NVarChar { length: 60 },
+            ),
+            TableColumn::not_null("is_rowguidcol", SqlType::Bit),
+        ],
+    );
+    for ordinal in 1..=100 {
+        table.push_row(vec![
+            SqlValue::Int(0),
+            SqlValue::String(format!("syscol_{ordinal}")),
+            SqlValue::Int(ordinal),
+            SqlValue::TinyInt(56),
+            SqlValue::Int(56),
+            SqlValue::SmallInt(4),
+            SqlValue::TinyInt(10),
+            SqlValue::TinyInt(0),
+            SqlValue::Bit(true),
+            SqlValue::Bit(false),
+            SqlValue::Bit(false),
+            SqlValue::Int(0),
+            SqlValue::String("NOT_APPLICABLE".to_owned()),
+            SqlValue::Bit(false),
+        ]);
     }
     table
 }
@@ -565,6 +620,31 @@ pub fn column_length(database: &Database, table: &str, column: &str) -> Option<i
     Some(i32::from(shape.max_length))
 }
 
+/// `COLUMNPROPERTY(object_id, column, property)`. Unknown objects, columns
+/// and properties report `NULL`, as SQL Server does.
+#[must_use]
+pub fn column_property(
+    database: &Database,
+    object_id: i32,
+    column: &str,
+    property: &str,
+) -> Option<SqlValue> {
+    let position = usize::try_from(object_id).ok()?;
+    let table = database.tables().nth(position.checked_sub(1)?)?;
+    let index = table.column_index(column)?;
+    let column = table.column(index)?;
+    let shape = TypeShape::of(column.data_type);
+    Some(match property.to_ascii_lowercase().as_str() {
+        "isidentity" => SqlValue::Int(i32::from(column.identity.is_some())),
+        "allowsnull" => SqlValue::Int(i32::from(column.nullable)),
+        "columnid" => SqlValue::Int(i32::try_from(index + 1).unwrap_or(i32::MAX)),
+        "iscomputed" => SqlValue::Int(0),
+        "precision" => SqlValue::Int(i32::from(shape.precision)),
+        "scale" => SqlValue::Int(i32::from(shape.scale)),
+        _ => return None,
+    })
+}
+
 fn tables(database: &Database) -> Table {
     let mut table = Table::new(
         "sys",
@@ -840,6 +920,79 @@ fn indexes(database: &Database) -> Table {
                     SqlValue::String(filter.display_name())
                 }),
             ]);
+            index_id = index_id.saturating_add(1);
+        }
+    }
+    table
+}
+
+/// One row per column of every primary-key, unique, and secondary index.
+///
+/// Kysely's migrator probes this view before it creates an index:
+/// `IF NOT EXISTS (SELECT 1 FROM sys.index_columns … WHERE key_ordinal = 1 …)`.
+fn index_columns(database: &Database) -> Table {
+    let mut table = Table::new(
+        "sys",
+        "index_columns",
+        vec![
+            TableColumn::not_null("object_id", SqlType::Int),
+            TableColumn::not_null("index_id", SqlType::Int),
+            TableColumn::not_null("index_column_id", SqlType::Int),
+            TableColumn::not_null("column_id", SqlType::Int),
+            TableColumn::not_null("key_ordinal", SqlType::TinyInt),
+            TableColumn::not_null("partition_ordinal", SqlType::TinyInt),
+            TableColumn::not_null("is_descending_key", SqlType::Bit),
+            TableColumn::not_null("is_included_column", SqlType::Bit),
+        ],
+    );
+    for (position, table_source) in database.tables().enumerate() {
+        let object_id = i32::try_from(position + 1).unwrap_or(i32::MAX);
+        let mut index_id = 1_i32;
+        let mut add_index = |index_id: i32, key: &[String], include: &[String]| {
+            let mut index_column_id = 0_i32;
+            for (ordinal, column) in key.iter().enumerate() {
+                let Some(column_id) = table_source.column_index(column) else {
+                    continue;
+                };
+                index_column_id = index_column_id.saturating_add(1);
+                table.push_row(vec![
+                    SqlValue::Int(object_id),
+                    SqlValue::Int(index_id),
+                    SqlValue::Int(index_column_id),
+                    SqlValue::Int(i32::try_from(column_id + 1).unwrap_or(i32::MAX)),
+                    SqlValue::TinyInt(u8::try_from(ordinal + 1).unwrap_or(u8::MAX)),
+                    SqlValue::TinyInt(0),
+                    SqlValue::Bit(false),
+                    SqlValue::Bit(false),
+                ]);
+            }
+            for column in include {
+                let Some(column_id) = table_source.column_index(column) else {
+                    continue;
+                };
+                index_column_id = index_column_id.saturating_add(1);
+                table.push_row(vec![
+                    SqlValue::Int(object_id),
+                    SqlValue::Int(index_id),
+                    SqlValue::Int(index_column_id),
+                    SqlValue::Int(i32::try_from(column_id + 1).unwrap_or(i32::MAX)),
+                    SqlValue::TinyInt(0),
+                    SqlValue::TinyInt(0),
+                    SqlValue::Bit(false),
+                    SqlValue::Bit(true),
+                ]);
+            }
+        };
+        for constraint in table_source
+            .primary_key
+            .iter()
+            .chain(table_source.uniques.iter())
+        {
+            add_index(index_id, &constraint.columns, &[]);
+            index_id = index_id.saturating_add(1);
+        }
+        for index in &table_source.indexes {
+            add_index(index_id, &index.columns, &index.include);
             index_id = index_id.saturating_add(1);
         }
     }

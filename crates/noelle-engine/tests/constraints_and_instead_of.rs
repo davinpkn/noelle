@@ -549,6 +549,54 @@ fn on_update_without_cascade_blocks_key_change_but_allows_other_columns() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn instead_of_insert_returns_its_output_rows() {
+    // TypeORM captures a generated key with `DECLARE @keys TABLE (…);
+    // INSERT … OUTPUT INSERTED.id INTO @keys …; SELECT * FROM @keys`. An
+    // INSTEAD OF trigger still has to fill the variable from the statement's
+    // own rows, or the caller sees no key at all.
+    let engine = engine();
+    let mut session = session();
+    exec(
+        &engine,
+        &mut session,
+        "CREATE TABLE dbo.contacts (id numeric(9,0) IDENTITY(1,1) NOT NULL, name varchar(30) NOT NULL);
+         CREATE TABLE dbo.contacts_log (name varchar(30) NOT NULL);",
+    );
+    exec(
+        &engine,
+        &mut session,
+        "CREATE TRIGGER trg_contacts_ins ON dbo.contacts INSTEAD OF INSERT AS
+         BEGIN
+             INSERT INTO dbo.contacts_log (name) SELECT name FROM inserted;
+             INSERT INTO dbo.contacts (name) SELECT name FROM inserted;
+         END",
+    );
+
+    let outcome = exec(
+        &engine,
+        &mut session,
+        "DECLARE @keys TABLE (id numeric(9,0));
+         INSERT INTO dbo.contacts (name) OUTPUT INSERTED.id INTO @keys VALUES ('ada');
+         SELECT id FROM @keys",
+    );
+    assert_eq!(outcome.result_sets.len(), 1);
+    assert_eq!(outcome.result_sets[0].rows.len(), 1);
+    assert!(
+        matches!(outcome.result_sets[0].rows[0][0], SqlValue::Decimal(_)),
+        "the attempted identity value comes back, got {:?}",
+        outcome.result_sets[0].rows[0][0]
+    );
+    // The trigger itself still wrote both rows once.
+    let outcome = exec(
+        &engine,
+        &mut session,
+        "SELECT (SELECT COUNT(*) FROM dbo.contacts), (SELECT COUNT(*) FROM dbo.contacts_log)",
+    );
+    assert_eq!(outcome.result_sets[0].rows[0][0], SqlValue::Int(1));
+    assert_eq!(outcome.result_sets[0].rows[0][1], SqlValue::Int(1));
+}
+
+#[test]
 fn instead_of_triggers_on_table_insert_update_delete_and_self_reinsert() {
     let engine = engine();
     let mut session = session();

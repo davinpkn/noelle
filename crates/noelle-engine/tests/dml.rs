@@ -1013,3 +1013,66 @@ fn trailing_spaces_that_do_not_fit_are_dropped() {
     let outcome = engine.execute(&mut session, "INSERT INTO pad (v) VALUES ('DSV1XX')");
     assert_eq!(outcome.error.map(|error| error.number), Some(2628));
 }
+
+#[test]
+fn unique_key_cache_follows_updates_and_deletes() {
+    let engine = Engine::new();
+    let mut session = Session::new("demo", "sa");
+    let outcome = engine.execute(
+        &mut session,
+        "CREATE TABLE dbo.cache_test (id int NOT NULL PRIMARY KEY, v int);
+         INSERT INTO dbo.cache_test VALUES (1, 10), (2, 20)",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+    // The duplicate is caught against the cached key set.
+    let outcome = engine.execute(&mut session, "INSERT INTO dbo.cache_test VALUES (2, 30)");
+    assert_eq!(outcome.error.map(|error| error.number), Some(2627));
+
+    // Moving a key frees the old value and occupies the new one.
+    let outcome = engine.execute(
+        &mut session,
+        "UPDATE dbo.cache_test SET id = 3 WHERE id = 2;
+         INSERT INTO dbo.cache_test VALUES (2, 30)",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let outcome = engine.execute(&mut session, "INSERT INTO dbo.cache_test VALUES (3, 40)");
+    assert_eq!(outcome.error.map(|error| error.number), Some(2627));
+
+    // Deleting a key lets the same key be inserted again.
+    let outcome = engine.execute(
+        &mut session,
+        "DELETE FROM dbo.cache_test WHERE id = 2;
+         INSERT INTO dbo.cache_test VALUES (2, 50)",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+}
+
+#[test]
+fn numeric_precision_overflow_is_8115() {
+    let engine = Engine::new();
+    let mut session = Session::new("demo", "sa");
+
+    let outcome = engine.execute(&mut session, "SELECT CAST(100000 AS numeric(4,0))");
+    let error = outcome.error.expect("100000 does not fit numeric(4,0)");
+    assert_eq!(error.number, 8115);
+    assert_eq!(
+        error.message,
+        "Arithmetic overflow error converting int to data type numeric."
+    );
+
+    // The same limit applies to a DECLARE initializer and to SET.
+    let outcome = engine.execute(
+        &mut session,
+        "DECLARE @n numeric(4,0) = CAST(100000 AS int); SET @n = 20000",
+    );
+    assert_eq!(outcome.error.map(|error| error.number), Some(8115));
+
+    // Inside the precision it round-trips.
+    let outcome = engine.execute(&mut session, "SELECT CAST(9999 AS numeric(4,0))");
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(
+        outcome.result_sets[0].rows[0][0],
+        SqlValue::Decimal(rust_decimal::Decimal::new(9999, 0))
+    );
+}

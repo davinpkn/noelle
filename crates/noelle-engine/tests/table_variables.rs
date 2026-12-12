@@ -287,3 +287,37 @@ fn temp_table_index_is_usable() {
          'ux_orders_note'. The duplicate key value is (a)."
     );
 }
+
+#[test]
+fn table_variable_ignores_inline_index_clauses() {
+    let engine = engine();
+    let mut session = Session::new("demo", "sa");
+
+    // T-SQL lets a table variable declare storage indexes inline. They do
+    // not change the rows, and the definition parser must not read
+    // `INDEX ix_coordenada (…)` as a column whose type is `ix_coordenada`.
+    let outcome = engine.execute(
+        &mut session,
+        "DECLARE @aeroporto TABLE ( \
+             seqaeroporto NUMERIC(9) PRIMARY KEY, \
+             codiata VARCHAR(5) COLLATE Latin1_General_CI_AS NOT NULL, \
+             latitude NUMERIC(11,7) NOT NULL, \
+             longitude NUMERIC(11,7) NOT NULL, \
+             INDEX ix_coordenada (latitude, longitude) \
+         ) \
+         INSERT INTO @aeroporto (seqaeroporto, codiata, latitude, longitude) \
+         VALUES (1, 'ORG', 1.5, 2.5) \
+         SELECT COUNT(*) FROM @aeroporto",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(outcome.result_sets[0].rows[0][0], SqlValue::Int(1));
+
+    let outcome = engine.execute(
+        &mut session,
+        "DECLARE @t TABLE (id int NOT NULL, UNIQUE NONCLUSTERED INDEX ux_t (id)) \
+         INSERT INTO @t (id) VALUES (1), (2) \
+         SELECT COUNT(*) FROM @t",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(outcome.result_sets[0].rows[0][0], SqlValue::Int(2));
+}

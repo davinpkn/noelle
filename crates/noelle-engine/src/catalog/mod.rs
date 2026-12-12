@@ -194,6 +194,7 @@ fn restore_rows(table: &mut Table, rows: &[RowUndo]) {
     else {
         return;
     };
+    let mut changed = false;
     for undo in rows.iter().rev() {
         let position = table.rows.iter().position(|row| {
             indices
@@ -201,14 +202,24 @@ fn restore_rows(table: &mut Table, rows: &[RowUndo]) {
                 .zip(&undo.key)
                 .all(|(index, value)| crate::executor::values_equal(&row[*index], value))
         });
-        match (&undo.before, position) {
-            (Some(before), Some(position)) => table.rows[position] = before.clone(),
-            (Some(before), None) => table.rows.push(before.clone()),
+        changed |= match (&undo.before, position) {
+            (Some(before), Some(position)) => {
+                table.rows[position] = before.clone();
+                true
+            }
+            (Some(before), None) => {
+                table.rows.push(before.clone());
+                true
+            }
             (None, Some(position)) => {
                 table.rows.remove(position);
+                true
             }
-            (None, None) => {}
-        }
+            (None, None) => false,
+        };
+    }
+    if changed {
+        table.invalidate_unique_keys();
     }
 }
 
@@ -225,21 +236,47 @@ pub(crate) fn apply_rows(table: &mut Table, rows: &[RowUndo]) {
     else {
         return;
     };
+    let mut changed = false;
     for undo in rows {
+        // An insert only ever appends: live already has the row and the
+        // committed copy is one step behind, so there is nothing to look up.
+        // Extending the shared key cache, instead of clearing it, keeps it
+        // usable for the next insert.
+        if undo.before.is_none()
+            && let Some(after) = &undo.after
+        {
+            table.rows.push(after.clone());
+            table.remember_inserted_keys(std::slice::from_ref(after));
+            continue;
+        }
         let position = table.rows.iter().position(|row| {
             indices
                 .iter()
                 .zip(&undo.key)
                 .all(|(index, value)| crate::executor::values_equal(&row[*index], value))
         });
-        match (&undo.after, position) {
-            (Some(after), Some(position)) => table.rows[position] = after.clone(),
-            (Some(after), None) => table.rows.push(after.clone()),
+        changed |= match (&undo.after, position) {
+            (Some(after), Some(position)) => {
+                if table.rows[position] != *after {
+                    table.rows[position] = after.clone();
+                    true
+                } else {
+                    false
+                }
+            }
+            (Some(after), None) => {
+                table.rows.push(after.clone());
+                true
+            }
             (None, Some(position)) => {
                 table.rows.remove(position);
+                true
             }
-            (None, None) => {}
-        }
+            (None, None) => false,
+        };
+    }
+    if changed {
+        table.invalidate_unique_keys();
     }
 }
 

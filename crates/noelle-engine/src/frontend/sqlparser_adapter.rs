@@ -1447,6 +1447,7 @@ pub(crate) fn parse_table_definition(
     definition: &str,
     line: u32,
 ) -> Result<(Vec<ir::ColumnDefinition>, Vec<ir::TableConstraint>), EngineError> {
+    let definition = strip_inline_indexes(definition);
     let text = format!("CREATE TABLE @{name} {definition}");
     let statement = parse_statement_text(&text, line)?;
     match statement {
@@ -1456,6 +1457,69 @@ pub(crate) fn parse_table_definition(
             line,
         )),
     }
+}
+
+/// Removes T-SQL inline index clauses from a table definition:
+/// `INDEX ix (a, b)`, `UNIQUE NONCLUSTERED INDEX ix (a)`, with their
+/// `WITH (...)`/`WHERE ...` tail. `DECLARE @t TABLE` accepts them, but they
+/// only describe storage; the engine keeps no index for a table variable.
+fn strip_inline_indexes(definition: &str) -> String {
+    let trimmed = definition.trim();
+    let Some(inner) = trimmed
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return definition.to_owned();
+    };
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut chars = inner.char_indices().peekable();
+    while let Some((index, character)) = chars.next() {
+        if let Some(opening) = quote {
+            if character == opening {
+                if chars.peek().is_some_and(|(_, next)| *next == opening) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' | '[' => quote = Some(if character == '[' { ']' } else { character }),
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                items.push(&inner[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(&inner[start..]);
+    let is_inline_index = |item: &str| {
+        let words: Vec<String> = item
+            .split_whitespace()
+            .take(3)
+            .map(|word| word.to_ascii_uppercase())
+            .collect();
+        let modifier = |word: &str| matches!(word, "UNIQUE" | "CLUSTERED" | "NONCLUSTERED");
+        match words.as_slice() {
+            [first, ..] if first == "INDEX" => true,
+            [first, second, ..] if modifier(first) && second == "INDEX" => true,
+            [first, second, third] if modifier(first) && modifier(second) && third == "INDEX" => {
+                true
+            }
+            _ => false,
+        }
+    };
+    let kept: Vec<&str> = items
+        .into_iter()
+        .filter(|item| !is_inline_index(item.trim()))
+        .collect();
+    format!("({})", kept.join(","))
 }
 
 fn lower_create_view(view: &ast::CreateView, line: u32) -> Result<ir::Statement, EngineError> {

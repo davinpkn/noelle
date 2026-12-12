@@ -421,6 +421,104 @@ fn sys_indexes_reports_declared_indexes() {
 }
 
 #[test]
+fn sys_index_columns_reports_key_and_included_columns() {
+    let engine = Engine::new();
+    let mut session = session();
+    let outcome = engine.execute(
+        &mut session,
+        "CREATE TABLE dbo.t (id int NOT NULL, a int NOT NULL, b int NOT NULL, \
+         CONSTRAINT pk_t PRIMARY KEY (id)) \
+         CREATE INDEX ix_t_ab ON dbo.t (a, b) INCLUDE (id)",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+    // Kysely's migrator guard before CREATE INDEX.
+    let outcome = engine.execute(
+        &mut session,
+        "SELECT COUNT(*) FROM sys.index_columns ic \
+         JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+         WHERE ic.object_id = OBJECT_ID('t') AND ic.key_ordinal = 1 AND c.name = 'a'",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(outcome.result_sets[0].rows[0][0], SqlValue::Int(1));
+
+    let outcome = engine.execute(
+        &mut session,
+        "SELECT c.name, ic.key_ordinal, ic.is_included_column \
+         FROM sys.index_columns ic \
+         JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+         WHERE ic.object_id = OBJECT_ID('t') ORDER BY ic.index_id, ic.index_column_id",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let rows: Vec<(String, u8, bool)> = outcome.result_sets[0]
+        .rows
+        .iter()
+        .map(|row| match (&row[0], &row[1], &row[2]) {
+            (SqlValue::String(name), SqlValue::TinyInt(ordinal), SqlValue::Bit(included)) => {
+                (name.clone(), *ordinal, *included)
+            }
+            other => panic!("sys.index_columns returned {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("id".to_owned(), 1, false),
+            ("a".to_owned(), 1, false),
+            ("b".to_owned(), 2, false),
+            ("id".to_owned(), 0, true),
+        ]
+    );
+}
+
+#[test]
+fn sys_all_columns_feeds_the_ten_thousand_row_tally() {
+    let engine = Engine::new();
+    let mut session = session();
+    let outcome = engine.execute(
+        &mut session,
+        "SELECT COUNT(*) FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(outcome.result_sets[0].rows[0][0], SqlValue::Int(10_000));
+}
+
+#[test]
+fn columnproperty_reports_identity_and_nullability() {
+    let engine = Engine::new();
+    let mut session = session();
+    let outcome = engine.execute(
+        &mut session,
+        "CREATE TABLE dbo.t (id int IDENTITY NOT NULL, note nvarchar(20) NULL, \
+         amount numeric(10,2) NOT NULL)",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+    let outcome = engine.execute(
+        &mut session,
+        "SELECT \
+           COLUMNPROPERTY(OBJECT_ID('dbo.t'), 'id', 'IsIdentity'), \
+           COLUMNPROPERTY(OBJECT_ID('dbo.t'), 'note', 'AllowsNull'), \
+           COLUMNPROPERTY(OBJECT_ID('dbo.t'), 'amount', 'ColumnId'), \
+           COLUMNPROPERTY(OBJECT_ID('dbo.t'), 'note', 'IsIdentity'), \
+           COLUMNPROPERTY(OBJECT_ID('dbo.t'), 'missing', 'IsIdentity'), \
+           COLUMNPROPERTY(999999, 'id', 'IsIdentity')",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(
+        outcome.result_sets[0].rows[0],
+        vec![
+            SqlValue::Int(1),
+            SqlValue::Int(1),
+            SqlValue::Int(3),
+            SqlValue::Int(0),
+            SqlValue::Null,
+            SqlValue::Null,
+        ]
+    );
+}
+
+#[test]
 fn alter_table_adds_a_column_with_its_default() {
     let engine = Engine::new();
     let mut session = session();
