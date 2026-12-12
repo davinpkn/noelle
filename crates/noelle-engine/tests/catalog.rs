@@ -885,3 +885,89 @@ fn sys_parameters_lists_a_procedures_parameters() {
     );
     assert_eq!(scalar(&outcome), &SqlValue::Int(1));
 }
+
+#[test]
+fn restore_filelistonly_disk_sql_sys_databases_and_reconfigure() {
+    let engine = Engine::new();
+    let mut session = session();
+
+    // `sys.databases` reports the current and system databases.
+    let outcome = engine.execute(
+        &mut session,
+        "SELECT name FROM sys.databases WHERE name = 'demo'",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(
+        outcome.result_sets[0].rows,
+        vec![vec![SqlValue::String("demo".to_owned())]]
+    );
+
+    // `sp_configure` and `RECONFIGURE` are accepted as no-ops.
+    let outcome = engine.execute(
+        &mut session,
+        "EXEC sp_configure 'show advanced options', 1; RECONFIGURE;",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+    // Write a temporary `.bak` + companion `.sql` script to test disk restore.
+    let dir = std::env::temp_dir().join(format!("noelle-restore-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let bak_path = dir.join("sample_db.bak");
+    let sql_path = dir.join("sample_db.sql");
+    fs::write(&bak_path, b"MSSQLBAK\x02\x00\x00\x00").expect("write bak");
+    fs::write(
+        &sql_path,
+        "CREATE TABLE dbo.items (id int PRIMARY KEY, label varchar(20) NOT NULL);\nGO\n\
+         INSERT INTO dbo.items (id, label) VALUES (1, 'restored');\n",
+    )
+    .expect("write companion sql");
+
+    let bak_str = bak_path.to_str().expect("utf8 path");
+    let outcome = engine.execute(
+        &mut session,
+        &format!("RESTORE FILELISTONLY FROM DISK = '{bak_str}'"),
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(outcome.result_sets[0].rows.len(), 2);
+    assert_eq!(
+        outcome.result_sets[0].rows[0][0],
+        SqlValue::String("sample_db".to_owned())
+    );
+    assert_eq!(
+        outcome.result_sets[0].rows[0][2],
+        SqlValue::String("D".to_owned())
+    );
+    assert_eq!(
+        outcome.result_sets[0].rows[1][2],
+        SqlValue::String("L".to_owned())
+    );
+
+    let outcome = engine.execute(
+        &mut session,
+        &format!(
+            "RESTORE DATABASE restored_db FROM DISK = '{bak_str}' \
+             WITH REPLACE, MOVE 'sample_db' TO '/var/opt/mssql/data/restored_db.mdf', \
+             MOVE 'sample_db_Log' TO '/var/opt/mssql/data/restored_db_Log.ldf'"
+        ),
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+    let outcome = engine.execute(&mut session, "USE restored_db; SELECT label FROM dbo.items");
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(
+        outcome.result_sets[0].rows,
+        vec![vec![SqlValue::String("restored".to_owned())]]
+    );
+
+    // A binary `.bak` without a companion `.sql` reports Msg 51000 cleanly.
+    let raw_bak = dir.join("only_binary.bak");
+    fs::write(&raw_bak, b"MSSQLBAK\x02\x00\x00\x00").expect("write raw bak");
+    let raw_str = raw_bak.to_str().expect("utf8 path");
+    let outcome = engine.execute(
+        &mut session,
+        &format!("RESTORE DATABASE other_db FROM DISK = '{raw_str}' WITH REPLACE"),
+    );
+    assert_eq!(outcome.error.map(|e| e.number), Some(51_000));
+    let _ = fs::remove_dir_all(&dir);
+}

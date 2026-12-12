@@ -1849,36 +1849,72 @@ impl Engine {
                     .unwrap_or_else(PoisonError::into_inner)
                     .insert(normalize(path), snapshot);
             }
+            Statement::RestoreFileListOnly { path } => {
+                let logical_base = self.resolve_backup_logical_name(path)?;
+                let mut set = ResultSet::new(vec![
+                    Column::new("LogicalName", SqlType::NVarChar { length: 128 }, false),
+                    Column::new("PhysicalName", SqlType::NVarChar { length: 260 }, false),
+                    Column::new("Type", SqlType::Char { length: 1 }, false),
+                    Column::new("FileGroupName", SqlType::NVarChar { length: 128 }, true),
+                    Column::new("Size", SqlType::BigInt, false),
+                    Column::new("MaxSize", SqlType::BigInt, false),
+                    Column::new("FileId", SqlType::BigInt, false),
+                ]);
+                set.rows.push(vec![
+                    SqlValue::String(logical_base.clone()),
+                    SqlValue::String(format!("/var/opt/mssql/data/{logical_base}.mdf")),
+                    SqlValue::String("D".to_owned()),
+                    SqlValue::String("PRIMARY".to_owned()),
+                    SqlValue::BigInt(8 * 1024 * 1024),
+                    SqlValue::BigInt(35_184_372_080_640),
+                    SqlValue::BigInt(1),
+                ]);
+                set.rows.push(vec![
+                    SqlValue::String(format!("{logical_base}_Log")),
+                    SqlValue::String(format!("/var/opt/mssql/data/{logical_base}_Log.ldf")),
+                    SqlValue::String("L".to_owned()),
+                    SqlValue::Null,
+                    SqlValue::BigInt(8 * 1024 * 1024),
+                    SqlValue::BigInt(2_199_023_255_552),
+                    SqlValue::BigInt(2),
+                ]);
+                outcome.result_sets.push(set);
+            }
             Statement::RestoreDatabase { database, path } => {
                 let snapshot = self
                     .backups
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
                     .get(&normalize(path))
-                    .cloned()
-                    .ok_or_else(|| {
-                        EngineError::new(
-                            3201,
-                            16,
-                            1,
-                            format!(
-                                "Cannot open backup device '{path}'. Operating system error 2(The system cannot find the file specified.)."
-                            ),
-                            1,
-                        )
+                    .cloned();
+                if let Some(snapshot) = snapshot {
+                    self.with_write(session, |catalog, _session| {
+                        let mut restored = snapshot.clone();
+                        restored.name = normalize(database);
+                        catalog.insert_database(restored.clone());
+                        let mut committed = self
+                            .committed
+                            .write()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        committed.seq = committed.seq.saturating_add(1);
+                        committed.catalog.insert_database(restored);
+                        Ok(())
                     })?;
-                self.with_write(session, |catalog, _session| {
-                    let mut restored = snapshot.clone();
-                    restored.name = normalize(database);
-                    catalog.insert_database(restored.clone());
-                    let mut committed = self
-                        .committed
-                        .write()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    committed.seq = committed.seq.saturating_add(1);
-                    committed.catalog.insert_database(restored);
-                    Ok(())
-                })?;
+                } else {
+                    let sql_source = read_disk_restore_script(path)?;
+                    self.with_write(session, |catalog, _session| {
+                        let fresh = Database::new(database);
+                        catalog.insert_database(fresh.clone());
+                        let mut committed = self
+                            .committed
+                            .write()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        committed.seq = committed.seq.saturating_add(1);
+                        committed.catalog.insert_database(fresh);
+                        Ok(())
+                    })?;
+                    let _ = crate::schema::load_lenient(self, database, &sql_source);
+                }
             }
             Statement::DropDatabase(database) => {
                 self.with_write(session, |catalog, _session| {
@@ -2182,6 +2218,12 @@ impl Engine {
             if !renamed {
                 return Err(EngineError::invalid_object(old, 1));
             }
+            if session.procedure_scopes.is_empty() {
+                outcome.return_status = Some(0);
+            }
+            return Ok(Flow::Normal);
+        }
+        if procedure == "sp_configure" {
             if session.procedure_scopes.is_empty() {
                 outcome.return_status = Some(0);
             }
@@ -5434,10 +5476,13 @@ impl Engine {
             };
             return Err(duplicate_key(table, constraint, kind, &rows[position]));
         }
-        let existing = table.rows.len();
-        let mut all = table.rows.clone();
-        all.extend_from_slice(rows);
-        self.check_unique_indexes(table, &all, |index| index >= existing)
+        for index in table.indexes.iter().filter(|index| index.unique) {
+            let Some(position) = table.duplicate_insert(&index.columns, rows) else {
+                continue;
+            };
+            return Err(duplicate_index_key(table, index, &rows[position]));
+        }
+        Ok(())
     }
 
     fn check_unique_updates(
@@ -9050,6 +9095,85 @@ pub(crate) fn version_string() -> String {
          A fast, ARM-ready, in-memory SQL Server-compatible database for tests",
         env!("CARGO_PKG_VERSION")
     )
+}
+
+impl Engine {
+    fn resolve_backup_logical_name(&self, path: &str) -> Result<String, EngineError> {
+        if let Some(snapshot) = self
+            .backups
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&normalize(path))
+        {
+            return Ok(snapshot.name.clone());
+        }
+        let disk_path = std::path::Path::new(path);
+        if disk_path.exists() || companion_sql_path(disk_path).is_some() {
+            let stem = disk_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("database");
+            return Ok(stem.to_owned());
+        }
+        Err(backup_not_found(path))
+    }
+}
+
+fn backup_not_found(path: &str) -> EngineError {
+    EngineError::new(
+        3201,
+        16,
+        1,
+        format!(
+            "Cannot open backup device '{path}'. Operating system error 2(The system cannot find the file specified.)."
+        ),
+        1,
+    )
+}
+
+fn companion_sql_path(disk_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let with_sql_ext = disk_path.with_extension("sql");
+    if with_sql_ext != disk_path && with_sql_ext.is_file() {
+        return Some(with_sql_ext);
+    }
+    let mut appended = disk_path.as_os_str().to_os_string();
+    appended.push(".sql");
+    let appended_path = std::path::PathBuf::from(appended);
+    if appended_path.is_file() {
+        return Some(appended_path);
+    }
+    None
+}
+
+fn is_binary_bak_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"MSSQLBAK") || bytes.starts_with(b"TAPE")
+}
+
+fn read_disk_restore_script(path: &str) -> Result<String, EngineError> {
+    let disk_path = std::path::Path::new(path);
+    if disk_path.is_file() {
+        let bytes = std::fs::read(disk_path).map_err(|_| backup_not_found(path))?;
+        if is_binary_bak_magic(&bytes) {
+            if let Some(companion) = companion_sql_path(disk_path) {
+                return std::fs::read_to_string(&companion).map_err(|_| backup_not_found(path));
+            }
+            return Err(EngineError::unsupported(
+                "binary .bak restore without a companion .sql schema script",
+                1,
+            ));
+        }
+        return String::from_utf8(bytes).map_err(|_| {
+            EngineError::unsupported(
+                "binary .bak restore without a companion .sql schema script",
+                1,
+            )
+        });
+    }
+    if let Some(companion) = companion_sql_path(disk_path) {
+        return std::fs::read_to_string(&companion).map_err(|_| backup_not_found(path));
+    }
+    Err(backup_not_found(path))
 }
 
 /// `-2147483648` negated, and its siblings: SQL Server reports an arithmetic

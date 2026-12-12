@@ -533,6 +533,12 @@ impl Table {
             constraints.push(primary.columns.as_slice());
         }
         constraints.extend(self.uniques.iter().map(|unique| unique.columns.as_slice()));
+        constraints.extend(
+            self.indexes
+                .iter()
+                .filter(|index| index.unique)
+                .map(|index| index.columns.as_slice()),
+        );
         let mut cache = self
             .unique_cache
             .lock()

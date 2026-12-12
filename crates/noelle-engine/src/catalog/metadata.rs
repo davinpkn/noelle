@@ -24,6 +24,7 @@ pub fn source(database: &Database, name: &str) -> Option<Table> {
         "sys.views" => Some(views(database)),
         "sys.indexes" => Some(indexes(database)),
         "sys.index_columns" => Some(index_columns(database)),
+        "sys.databases" => Some(databases(database)),
         "sys.database_files" => Some(database_files(database)),
         "sys.identity_columns" => Some(identity_columns(database)),
         "sys.default_constraints" => Some(default_constraints(database)),
@@ -208,6 +209,38 @@ fn all_columns(_database: &Database) -> Table {
             SqlValue::Int(0),
             SqlValue::String("NOT_APPLICABLE".to_owned()),
             SqlValue::Bit(false),
+        ]);
+    }
+    table
+}
+
+fn databases(database: &Database) -> Table {
+    let mut table = Table::new(
+        "sys",
+        "databases",
+        vec![
+            TableColumn::not_null("name", sysname()),
+            TableColumn::not_null("database_id", SqlType::Int),
+            TableColumn::not_null("state_desc", SqlType::NVarChar { length: 60 }),
+            TableColumn::not_null("is_read_committed_snapshot_on", SqlType::Bit),
+            TableColumn::not_null("snapshot_isolation_state", SqlType::TinyInt),
+        ],
+    );
+    let mut names = vec!["master".to_owned(), "tempdb".to_owned()];
+    if !names
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&database.name))
+    {
+        names.push(database.name.clone());
+    }
+    for name in names {
+        let is_current = name.eq_ignore_ascii_case(&database.name);
+        table.push_row(vec![
+            SqlValue::String(name.clone()),
+            SqlValue::Int(database_id(&name)),
+            SqlValue::String("ONLINE".to_owned()),
+            SqlValue::Bit(is_current && database.read_committed_snapshot),
+            SqlValue::TinyInt(u8::from(is_current && database.allow_snapshot_isolation)),
         ]);
     }
     table

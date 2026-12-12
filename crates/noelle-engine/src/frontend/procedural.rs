@@ -633,6 +633,11 @@ impl Parser<'_> {
             "CREATE" => self.parse_create_or_general(),
             "ALTER" => self.parse_alter(),
             "DROP" => self.parse_drop(),
+            // `RECONFIGURE [WITH OVERRIDE]`: accepted and ignored.
+            "RECONFIGURE" => {
+                self.pos = self.statement_end(self.pos);
+                Ok(ir::Statement::NoOp)
+            }
             // `UPDATE STATISTICS`: there is no optimiser to feed.
             "UPDATE"
                 if self
@@ -941,10 +946,23 @@ impl Parser<'_> {
         Ok(ir::Statement::BackupDatabase { database, path })
     }
 
-    /// `RESTORE DATABASE <name> FROM DISK = '<path>' WITH …`; the `MOVE`
-    /// clauses name files the simulator does not keep.
+    /// `RESTORE DATABASE <name> FROM DISK = '<path>' WITH …` or
+    /// `RESTORE FILELISTONLY FROM DISK = '<path>'`; `MOVE` clauses name files
+    /// the simulator does not keep.
     fn parse_restore(&mut self) -> Result<ir::Statement, EngineError> {
         self.expect_word("RESTORE")?;
+        if self.eat_word("FILELISTONLY") {
+            self.expect_word("FROM")?;
+            self.expect_word("DISK")?;
+            let Some(path) = self.take_string_literal() else {
+                return Err(EngineError::syntax(
+                    "RESTORE FILELISTONLY requires a DISK path",
+                    self.line(),
+                ));
+            };
+            self.skip_to_statement_end();
+            return Ok(ir::Statement::RestoreFileListOnly { path });
+        }
         self.expect_word("DATABASE")?;
         let database = self.parse_object_name()?;
         self.expect_word("FROM")?;

@@ -158,9 +158,15 @@ pub enum Statement {
         path: String,
     },
     /// `RESTORE DATABASE <name> FROM DISK = '<path>'`: clones the snapshot a
-    /// `BACKUP DATABASE` kept.
+    /// `BACKUP DATABASE` kept, or loads a `.sql` script (or companion `.sql`
+    /// beside a `.bak`) from disk.
     RestoreDatabase {
         database: String,
+        path: String,
+    },
+    /// `RESTORE FILELISTONLY FROM DISK = '<path>'`: reports logical data and
+    /// log file names for an in-memory backup or disk backup path.
+    RestoreFileListOnly {
         path: String,
     },
     DropDatabase(String),
