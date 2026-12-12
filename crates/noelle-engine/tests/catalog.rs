@@ -693,7 +693,7 @@ fn alter_table_adds_a_named_default_for_a_column() {
     let mut session = session();
     let outcome = engine.execute(
         &mut session,
-        "CREATE TABLE dbo.seeduser (id int NOT NULL, ultlogin datetime NULL) \
+        "CREATE TABLE dbo.seeduser (id int NOT NULL, last_login datetime NULL) \
          INSERT INTO dbo.seeduser (id) VALUES (1)",
     );
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
@@ -705,11 +705,11 @@ fn alter_table_adds_a_named_default_for_a_column() {
              SELECT 1 FROM sys.default_constraints dc \
              INNER JOIN sys.columns c \
                  ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id \
-             WHERE dc.parent_object_id = OBJECT_ID('seeduser') AND c.name = 'ultlogin' \
+             WHERE dc.parent_object_id = OBJECT_ID('seeduser') AND c.name = 'last_login' \
          ) \
          BEGIN \
              ALTER TABLE seeduser \
-             ADD CONSTRAINT df_seeduser_ultlogin DEFAULT '20250115 12:00:00' FOR ultlogin; \
+             ADD CONSTRAINT df_seeduser_last_login DEFAULT '20250115 12:00:00' FOR last_login; \
          END",
     );
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
@@ -718,7 +718,7 @@ fn alter_table_adds_a_named_default_for_a_column() {
     let outcome = engine.execute(
         &mut session,
         "INSERT INTO dbo.seeduser (id) VALUES (2) \
-         SELECT id, ultlogin FROM dbo.seeduser ORDER BY id",
+         SELECT id, last_login FROM dbo.seeduser ORDER BY id",
     );
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
     let rows = &outcome.result_sets[0].rows;
@@ -733,7 +733,7 @@ fn alter_table_adds_a_named_default_for_a_column() {
     assert_eq!(
         outcome.result_sets[0].rows,
         // The tokenizer upper-cases bare words, as SQL Server's parser does.
-        vec![vec![SqlValue::String("DF_SEEDUSER_ULTLOGIN".to_owned())]]
+        vec![vec![SqlValue::String("DF_SEEDUSER_LAST_LOGIN".to_owned())]]
     );
 }
 

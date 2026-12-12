@@ -99,7 +99,7 @@ where
 
     let response = prelogin::encode_response(request.encryption);
     messages
-        .write_typed_message(PacketType::Prelogin, &response)
+        .write_typed_message(PacketType::Reply, &response)
         .await?;
     Ok(request)
 }
@@ -154,7 +154,9 @@ where
     } else {
         u16::try_from(login.packet_size).unwrap_or(noelle_tds::packet::DEFAULT_PACKET_SIZE)
     };
-    client.send_login_ack(&database, packet_size).await?;
+    client
+        .send_login_ack(&database, packet_size, login.options.feature_ext())
+        .await?;
 
     // Whatever ends the connection, the session's transaction is rolled back
     // and its temp tables are dropped before the writer gate is released.
@@ -381,13 +383,20 @@ where
         Ok(())
     }
 
-    async fn send_login_ack(&mut self, database: &str, packet_size: u16) -> anyhow::Result<()> {
+    async fn send_login_ack(
+        &mut self,
+        database: &str,
+        packet_size: u16,
+        feature_ext: bool,
+    ) -> anyhow::Result<()> {
         let mut tokens = TokenWriter::with_capacity(256);
         tokens.login_ack(TDS_VERSION_7_4, "noelle");
         tokens.env_change_database(database, "");
         tokens.env_change_packet_size(packet_size);
         tokens.env_change_collation(COLLATION_LATIN1_CI_AS);
-        tokens.feature_ext_ack();
+        if feature_ext {
+            tokens.feature_ext_ack();
+        }
         tokens.done_result(DoneStatus::empty(), 0);
         self.messages
             .write_typed_message(PacketType::Reply, &tokens.into_inner())

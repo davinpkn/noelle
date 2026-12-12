@@ -138,8 +138,8 @@ impl TokenWriter {
         self.buf.push(7);
         self.buf.push(5);
         self.buf.extend_from_slice(&collation);
-        self.buf.push(5);
-        self.buf.extend_from_slice(&collation);
+        // Old value is empty on initial login (MS-TDS 2.2.7.9).
+        self.buf.push(0);
         self.end(len_pos);
     }
 
@@ -259,5 +259,20 @@ mod tests {
         let bytes = writer.into_inner();
         assert_eq!(bytes[0], token_id::COLMETADATA);
         assert!(bytes.contains(&token_id::ROW));
+    }
+
+    #[test]
+    fn env_change_collation_uses_empty_old_value_on_login() {
+        let collation = [0x09, 0x04, 0xD0, 0x00, 0x34];
+        let mut writer = TokenWriter::new();
+        writer.env_change_collation(collation);
+        let bytes = writer.into_inner();
+        assert_eq!(bytes[0], token_id::ENVCHANGE);
+        let declared = usize::from(u16::from_le_bytes([bytes[1], bytes[2]]));
+        assert_eq!(declared, bytes.len() - 3);
+        assert_eq!(bytes[3], 7); // SQL_COLLATION
+        assert_eq!(bytes[4], 5); // new value length
+        assert_eq!(&bytes[5..10], &collation);
+        assert_eq!(bytes[10], 0); // empty old value on initial login
     }
 }

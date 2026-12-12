@@ -1003,14 +1003,14 @@ fn trailing_spaces_that_do_not_fit_are_dropped() {
     let outcome = engine.execute(
         &mut session,
         "CREATE TABLE pad (v varchar(5), n nvarchar(5));
-         INSERT INTO pad VALUES ('DSV1      ', N'ab        ');
+         INSERT INTO pad VALUES ('ITEM1     ', N'ab        ');
          SELECT DATALENGTH(v), LEN(n) FROM pad",
     );
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
     let row = &outcome.result_sets.last().unwrap().rows[0];
     assert_eq!(row[0], SqlValue::Int(5));
     assert_eq!(row[1], SqlValue::Int(2));
-    let outcome = engine.execute(&mut session, "INSERT INTO pad (v) VALUES ('DSV1XX')");
+    let outcome = engine.execute(&mut session, "INSERT INTO pad (v) VALUES ('ITEM1X')");
     assert_eq!(outcome.error.map(|error| error.number), Some(2628));
 }
 

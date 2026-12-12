@@ -53,6 +53,12 @@ docker run --rm -p 1433:1433 -v ./schema.sql:/schema.sql:ro \
   serve --host 0.0.0.0 --port 1433 --database demo --schema /schema.sql
 ```
 
+For test harnesses that execute `/opt/mssql-tools18/bin/sqlcmd` (or shell utilities like `mkdir`/`cp`) inside the container, use the multi-arch `tools` variant (`debian:bookworm-slim` + `microsoft/go-sqlcmd`, with `/var/opt/mssql/data` and `/var/opt/mssql/backup` pre-created):
+
+```bash
+docker run --rm -p 1433:1433 ghcr.io/davinpkn/noelle:tools
+```
+
 ### Nix
 
 ```bash

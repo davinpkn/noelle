@@ -601,7 +601,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "noelle"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "noelle-engine"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "noelle-types",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "noelle-tds"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bitflags",
  "chrono",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "noelle-types"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "proptest",

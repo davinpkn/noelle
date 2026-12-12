@@ -2316,21 +2316,21 @@ fn a_window_over_an_apply_sees_its_own_source() {
     let mut session = Session::new("demo", "sa");
     let outcome = engine.execute(
         &mut session,
-        "CREATE TABLE dbo.stages (id int NOT NULL, hora char(4) NOT NULL, ordem int NOT NULL) \
-         INSERT INTO dbo.stages (id, hora, ordem) VALUES (1, '0800', 1), (1, '0900', 2)",
+        "CREATE TABLE dbo.stages (id int NOT NULL, hhmm char(4) NOT NULL, seq int NOT NULL) \
+         INSERT INTO dbo.stages (id, hhmm, seq) VALUES (1, '0800', 1), (1, '0900', 2)",
     );
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
 
     let outcome = engine.execute(
         &mut session,
-        "SELECT x.chegada FROM (VALUES (1)) AS v(id) OUTER APPLY ( \
+        "SELECT x.arrival FROM (VALUES (1)) AS v(id) OUTER APPLY ( \
            SELECT TOP 1 DATEADD(DAY, \
-             SUM(CASE WHEN s.hora < p.hora THEN 1 ELSE 0 END) OVER (ORDER BY s.ordem), \
-             CAST('2024-01-01' AS date)) AS chegada \
+             SUM(CASE WHEN s.hhmm < p.hhmm THEN 1 ELSE 0 END) OVER (ORDER BY s.seq), \
+             CAST('2024-01-01' AS date)) AS arrival \
            FROM dbo.stages AS s OUTER APPLY ( \
-             SELECT TOP 1 p.hora FROM dbo.stages AS p \
-             WHERE p.id = s.id AND p.ordem = s.ordem - 1) AS p \
-           WHERE s.id = v.id ORDER BY s.ordem DESC) AS x",
+             SELECT TOP 1 p.hhmm FROM dbo.stages AS p \
+             WHERE p.id = s.id AND p.seq = s.seq - 1) AS p \
+           WHERE s.id = v.id ORDER BY s.seq DESC) AS x",
     );
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
     assert_eq!(

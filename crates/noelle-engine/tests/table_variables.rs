@@ -295,19 +295,19 @@ fn table_variable_ignores_inline_index_clauses() {
 
     // T-SQL lets a table variable declare storage indexes inline. They do
     // not change the rows, and the definition parser must not read
-    // `INDEX ix_coordenada (…)` as a column whose type is `ix_coordenada`.
+    // `INDEX ix_coords (…)` as a column whose type is `ix_coords`.
     let outcome = engine.execute(
         &mut session,
-        "DECLARE @aeroporto TABLE ( \
-             seqaeroporto NUMERIC(9) PRIMARY KEY, \
-             codiata VARCHAR(5) COLLATE Latin1_General_CI_AS NOT NULL, \
+        "DECLARE @station TABLE ( \
+             station_id NUMERIC(9) PRIMARY KEY, \
+             code VARCHAR(5) COLLATE Latin1_General_CI_AS NOT NULL, \
              latitude NUMERIC(11,7) NOT NULL, \
              longitude NUMERIC(11,7) NOT NULL, \
-             INDEX ix_coordenada (latitude, longitude) \
+             INDEX ix_coords (latitude, longitude) \
          ) \
-         INSERT INTO @aeroporto (seqaeroporto, codiata, latitude, longitude) \
+         INSERT INTO @station (station_id, code, latitude, longitude) \
          VALUES (1, 'ORG', 1.5, 2.5) \
-         SELECT COUNT(*) FROM @aeroporto",
+         SELECT COUNT(*) FROM @station",
     );
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
     assert_eq!(outcome.result_sets[0].rows[0][0], SqlValue::Int(1));

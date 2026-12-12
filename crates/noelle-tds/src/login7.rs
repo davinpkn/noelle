@@ -56,6 +56,13 @@ impl LoginOptions {
     pub const fn user_instance(self) -> bool {
         self.option_flags1 & 0x10 != 0
     }
+
+    /// `fExtension` (MS-TDS 2.2.6.4) — client included a `FeatureExt` block and
+    /// expects a `FEATUREEXTACK` token in the login response.
+    #[must_use]
+    pub const fn feature_ext(self) -> bool {
+        self.option_flags3 & 0x10 != 0
+    }
 }
 
 /// A decoded `LOGIN7` request.
@@ -325,5 +332,20 @@ mod tests {
         assert_eq!(login.user_name, "sa");
         assert_eq!(login.password, "pw");
         assert_eq!(login.requested_database(), "demo");
+        assert!(!login.options.feature_ext());
+    }
+
+    #[test]
+    fn feature_ext_flag_reads_option_flags3_bit4() {
+        let mut opts = LoginOptions {
+            byte_order: 0,
+            option_flags1: 0,
+            option_flags2: 0,
+            option_flags3: 0,
+            type_flags: 0,
+        };
+        assert!(!opts.feature_ext());
+        opts.option_flags3 = 0x10;
+        assert!(opts.feature_ext());
     }
 }

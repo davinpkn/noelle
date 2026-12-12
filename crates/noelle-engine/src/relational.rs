@@ -1802,7 +1802,7 @@ impl<'a> QueryExecutor<'a> {
             Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Convert { expr, .. } => {
                 self.independent_of_from(ctx, expr)
             }
-            // A bound like `DATEADD(DAY, -3, outer.dtjornada)` is as
+            // A bound like `DATEADD(DAY, -3, outer.start_date)` is as
             // independent as the columns it reads.
             Expr::Function { args, .. } => args
                 .iter()
