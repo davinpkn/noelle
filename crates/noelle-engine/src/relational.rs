@@ -701,9 +701,14 @@ impl<'a> QueryExecutor<'a> {
         // belongs to the join. Without pushing it down the executor would
         // materialise the cartesian product first, which a report query with
         // eight comma-separated items cannot afford.
+        let cross_limit = self.cross_join_top_limit(ctx, select, order_by)?;
         let scan_ctx = ctx.with_filters(select.selection.as_ref(), &select.from);
-        let (source, selection) =
-            self.execute_from_with_predicate(&scan_ctx, &select.from, select.selection.as_ref())?;
+        let (source, selection) = self.execute_from_with_predicate(
+            &scan_ctx,
+            &select.from,
+            select.selection.as_ref(),
+            cross_limit,
+        )?;
 
         let source = match &selection {
             Some(predicate) => {
@@ -1006,11 +1011,40 @@ impl<'a> QueryExecutor<'a> {
     /// that resolves against the relations built so far becomes their join
     /// condition. The relation is the same, but the executor's hash join
     /// applies and the intermediate cartesian product never exists.
+    fn cross_join_top_limit(
+        &self,
+        ctx: &Ctx<'_>,
+        select: &Select,
+        order_by: &[OrderByExpr],
+    ) -> Result<Option<usize>, EngineError> {
+        let Some(top) = &select.top else {
+            return Ok(None);
+        };
+        if top.percent
+            || top.with_ties
+            || select.selection.is_some()
+            || !select.group_by.is_empty()
+            || select.having.is_some()
+            || select.distinct
+            || !order_by.is_empty()
+            || select
+                .projection
+                .iter()
+                .any(|item| contains_aggregate(&item.expr) || has_global_window(&item.expr))
+        {
+            return Ok(None);
+        }
+        let quantity = self.eval(ctx, &top.quantity)?;
+        let quantity = int_of(&quantity).unwrap_or(0);
+        Ok(Some(usize::try_from(quantity.max(0)).unwrap_or(usize::MAX)))
+    }
+
     fn execute_from_with_predicate(
         &self,
         ctx: &Ctx<'_>,
         from: &[TableWithJoins],
         selection: Option<&Expr>,
+        cross_limit: Option<usize>,
     ) -> Result<(Relation, Option<Expr>), EngineError> {
         // `a CROSS JOIN b` is `a, b`; any other join keeps its item whole.
         let mut items: Vec<Result<&TableFactor, &TableWithJoins>> = Vec::new();
@@ -1081,8 +1115,10 @@ impl<'a> QueryExecutor<'a> {
                     JoinKind::Inner,
                 )?,
                 // No predicate links the two sides yet; keep the cross join
-                // so a later predicate can still resolve across both.
-                None => cross_join(left, right),
+                // so a later predicate can still resolve across both. When the
+                // outer SELECT only needs `TOP (n)` rows without filtering,
+                // sorting or grouping, cap the cartesian product at `n`.
+                None => cross_join_limited(left, right, cross_limit),
             });
         }
         let relation = relation.unwrap_or_else(Relation::single_empty_row);
@@ -5222,10 +5258,19 @@ fn null_row(width: usize) -> Vec<SqlValue> {
 }
 
 fn cross_join(left: Relation, right: Relation) -> Relation {
+    cross_join_limited(left, right, None)
+}
+
+fn cross_join_limited(left: Relation, right: Relation, limit: Option<usize>) -> Relation {
     let fields = combined_fields(&left, &right);
-    let mut rows = Vec::with_capacity(left.rows.len().saturating_mul(right.rows.len()));
-    for left_row in &left.rows {
+    let total = left.rows.len().saturating_mul(right.rows.len());
+    let cap = limit.map_or(total, |n| total.min(n));
+    let mut rows = Vec::with_capacity(cap);
+    'outer: for left_row in &left.rows {
         for right_row in &right.rows {
+            if rows.len() >= cap {
+                break 'outer;
+            }
             rows.push(combined_row(left_row, right_row));
         }
     }
@@ -5233,6 +5278,74 @@ fn cross_join(left: Relation, right: Relation) -> Relation {
         names: NameIndex::default(),
         fields,
         rows,
+    }
+}
+
+/// True when `expr` contains a window function whose output depends on rows
+/// beyond the first `TOP (n)` rows (anything other than `ROW_NUMBER()` with an
+/// empty `PARTITION BY` and a constant/empty `ORDER BY`).
+fn has_global_window(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function {
+            name,
+            args,
+            over: Some(over),
+            ..
+        } => {
+            let trivial_row_number = name.eq_ignore_ascii_case("row_number")
+                && over.partition_by.is_empty()
+                && over
+                    .order_by
+                    .iter()
+                    .all(|o| is_constant_order_expr(&o.expr));
+            !trivial_row_number || args.iter().any(has_global_window)
+        }
+        Expr::Function { args, .. } => args.iter().any(has_global_window),
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::TryCast { expr, .. }
+        | Expr::Convert { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::XmlValue { expr, .. } => has_global_window(expr),
+        Expr::Binary { left, right, .. } => has_global_window(left) || has_global_window(right),
+        Expr::Between {
+            expr, low, high, ..
+        } => has_global_window(expr) || has_global_window(low) || has_global_window(high),
+        Expr::InList { expr, list, .. } => {
+            has_global_window(expr) || list.iter().any(has_global_window)
+        }
+        Expr::Like { expr, pattern, .. } => has_global_window(expr) || has_global_window(pattern),
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+        } => {
+            operand.as_deref().is_some_and(has_global_window)
+                || conditions
+                    .iter()
+                    .any(|(w, t)| has_global_window(w) || has_global_window(t))
+                || else_result.as_deref().is_some_and(has_global_window)
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            has_global_window(receiver) || args.iter().any(has_global_window)
+        }
+        _ => false,
+    }
+}
+
+fn is_constant_order_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::Subquery(query) => match &query.body {
+            SetExpr::Select(select) => {
+                select.from.is_empty()
+                    && select.projection.len() == 1
+                    && matches!(select.projection[0].expr, Expr::Literal(_))
+            }
+            _ => false,
+        },
+        _ => false,
     }
 }
 

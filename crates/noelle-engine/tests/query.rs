@@ -2834,3 +2834,25 @@ fn cross_join_filters_each_side_before_joining() {
     assert_eq!(pairs, vec![(1, 2), (2, 1), (3, 1), (3, 2)]);
     assert_eq!(outcome.result_sets[1].rows, vec![vec![SqlValue::Int(10)]]);
 }
+
+#[test]
+fn top_on_unfiltered_cross_join_with_row_number_tally_returns_exact_count() {
+    let engine = Engine::new();
+    let mut session = Session::new("master", "sa");
+    let outcome = engine.execute(
+        &mut session,
+        "SELECT TOP (5) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n
+         FROM sys.all_columns a CROSS JOIN sys.all_columns b",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(
+        outcome.result_sets[0].rows,
+        vec![
+            vec![SqlValue::BigInt(1)],
+            vec![SqlValue::BigInt(2)],
+            vec![SqlValue::BigInt(3)],
+            vec![SqlValue::BigInt(4)],
+            vec![SqlValue::BigInt(5)],
+        ]
+    );
+}

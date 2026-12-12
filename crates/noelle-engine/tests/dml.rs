@@ -1076,3 +1076,37 @@ fn numeric_precision_overflow_is_8115() {
         SqlValue::Decimal(rust_decimal::Decimal::new(9999, 0))
     );
 }
+
+#[test]
+fn varchar_and_char_width_checks_count_cp1252_characters_not_utf8_bytes() {
+    let engine = Engine::new();
+    let mut session = Session::new("demo", "sa");
+    let outcome = engine.execute(
+        &mut session,
+        "CREATE TABLE dbo.notes (v varchar(10) NOT NULL, c char(10) NOT NULL)",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+    // Ten accented Latin-1 characters occupy 20 UTF-8 bytes but only 10 bytes
+    // in CP1252, so they fit both varchar(10) and char(10).
+    let outcome = engine.execute(
+        &mut session,
+        "INSERT INTO dbo.notes (v, c) VALUES ('áéíóúãõçÊÔ', 'ÀÁÂÃÇÉÊÍÓÔ');
+         SELECT v, c FROM dbo.notes",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(
+        outcome.result_sets[0].rows[0],
+        vec![
+            SqlValue::String("áéíóúãõçÊÔ".to_owned()),
+            SqlValue::String("ÀÁÂÃÇÉÊÍÓÔ".to_owned()),
+        ]
+    );
+
+    // Eleven accented characters still report Msg 2628 truncation.
+    let outcome = engine.execute(
+        &mut session,
+        "INSERT INTO dbo.notes (v, c) VALUES ('áéíóúãõçÊÔü', 'ok')",
+    );
+    assert_eq!(outcome.error.map(|error| error.number), Some(2628));
+}

@@ -8570,15 +8570,16 @@ fn check_width(
     let too_wide = match (value, column.data_type) {
         (SqlValue::String(text), SqlType::Char { length }) => {
             // Assignment trims trailing spaces, so `char(10)` value `'1'`
-            // fits a `char(3)` column.
+            // fits a `char(3)` column. CP1252 is a single-byte code page, so
+            // accented Latin-1 characters are 1 byte each, not their UTF-8 len.
             length != noelle_types::MAX_LENGTH
-                && text.trim_end_matches(' ').len() > usize::from(length)
+                && text.trim_end_matches(' ').chars().count() > usize::from(length)
         }
         // Trailing spaces that do not fit are dropped without an error, for
         // the variable-length types too.
         (SqlValue::String(text), SqlType::VarChar { length }) => {
             length != noelle_types::MAX_LENGTH
-                && text.trim_end_matches(' ').len() > usize::from(length)
+                && text.trim_end_matches(' ').chars().count() > usize::from(length)
         }
         (SqlValue::String(text), SqlType::NChar { length }) => {
             length != noelle_types::MAX_LENGTH
