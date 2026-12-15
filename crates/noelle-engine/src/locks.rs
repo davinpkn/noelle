@@ -96,10 +96,11 @@ struct Grant {
 /// predicate against: SQL Server's reader still meets the old row and waits.
 #[derive(Debug, Clone)]
 pub(crate) struct Ghost {
-    pub session: u64,
     pub key: String,
     pub row: Vec<SqlValue>,
 }
+
+type GhostRows = HashMap<(u64, String), Vec<SqlValue>>;
 
 #[derive(Debug, Default)]
 struct State {
@@ -115,7 +116,7 @@ struct State {
     /// whether another session locks anything there without walking them.
     row_holders: HashMap<String, BTreeMap<u64, usize>>,
     /// Before-images of rows each session changed, per table.
-    ghosts: HashMap<String, Vec<Ghost>>,
+    ghosts: HashMap<String, GhostRows>,
     /// The sessions each waiting session is blocked by.
     waiting: BTreeMap<u64, BTreeSet<u64>>,
 }
@@ -266,7 +267,7 @@ impl State {
 
     fn drop_ghosts(&mut self, session: u64) {
         self.ghosts.retain(|_, ghosts| {
-            ghosts.retain(|ghost| ghost.session != session);
+            ghosts.retain(|(owner, _), _| *owner != session);
             !ghosts.is_empty()
         });
     }
@@ -396,8 +397,11 @@ impl LockManager {
             .map(|ghosts| {
                 ghosts
                     .iter()
-                    .filter(|ghost| ghost.session != session)
-                    .cloned()
+                    .filter(|((owner, _), _)| *owner != session)
+                    .map(|((_, key), row)| Ghost {
+                        key: key.clone(),
+                        row: row.clone(),
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -421,12 +425,7 @@ impl LockManager {
     pub(crate) fn add_ghost(&self, session: u64, table: &str, key: String, row: Vec<SqlValue>) {
         let mut state = self.state();
         let ghosts = state.ghosts.entry(table.to_owned()).or_default();
-        if !ghosts
-            .iter()
-            .any(|ghost| ghost.session == session && ghost.key == key)
-        {
-            ghosts.push(Ghost { session, key, row });
-        }
+        ghosts.entry((session, key)).or_insert(row);
     }
 
     /// Waits until no other session blocks `requests`. Grants nothing.
@@ -595,6 +594,25 @@ mod tests {
 
     fn x(resource: Resource) -> Request {
         Request::new(resource, Mode::Exclusive)
+    }
+
+    #[test]
+    fn first_before_image_is_scoped_to_the_owner() {
+        use noelle_types::SqlValue;
+        let locks = LockManager::new();
+        for (session, value) in [(1, 10), (1, 20), (2, 30)] {
+            locks.add_ghost(session, "t", "key".into(), vec![SqlValue::Int(value)]);
+        }
+        assert_eq!(
+            locks.foreign_exclusive_rows(2, "t").2[0].row,
+            [SqlValue::Int(10)]
+        );
+        locks.release_transaction(1);
+        assert!(locks.foreign_exclusive_rows(2, "t").2.is_empty());
+        assert_eq!(
+            locks.foreign_exclusive_rows(1, "t").2[0].row,
+            [SqlValue::Int(30)]
+        );
     }
 
     #[test]

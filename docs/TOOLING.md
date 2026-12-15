@@ -70,6 +70,61 @@ NOELLE_PORT=1433 node tests/interop/run.js
 | `login7` | arbitrary bytes | offset/length parser is total |
 | `sql_batch` | UTF-8 text | the engine returns a result or a SQL error, never panics |
 
+## Finding engine hot paths
+
+Run the release example from the workspace root. Each sample starts with a
+fresh engine and session. The median of five samples includes parsing and
+execution, excluding schema setup and TDS. The built-in cases check the result
+on every run.
+
+```bash
+cargo build --release -p noelle --example profile
+target/release/examples/profile                  # 20k-row tally, 1k catalog objects
+target/release/examples/profile correlated       # 10k outer rows, NOT EXISTS
+target/release/examples/profile schema.sql batch.sql
+python3 tools/scale.py                          # 1k, 2k, 4k rows per input
+python3 tools/scale.py --cases apply wide        # SELECT cases only
+```
+
+To compare revisions, save the first release example binary, then run
+`python3 tools/scale.py --binary /path/to/saved/profile` on the same machine.
+Compare medians at each size and how much time grows when row counts double.
+The scale cases exercise these specific costs, not the complexity of arbitrary SQL:
+
+| Operation | Structure and expected work |
+| --- | --- |
+| Next ID | `nextid` runs 100 MAX-plus-one inserts. For one numeric primary key the first lookup scans the table; subsequent lookups examine only appended rows until another mutation invalidates the cache. |
+| Triggered append | `trigger` fires an audit insert per autocommitted row. Keyed inserts use row undo; a later operation needing a transaction snapshot reconstructs the original state from that undo. |
+| Transactional append | `append` inserts one row per statement into a keyed table already holding the same number of rows. Validation precedes publication, avoiding a database snapshot and target copy per insert. |
+| Correlated APPLY | The first equality reaches a quarter of the inner table. A statement-local two-column hash index narrows each probe to at most one row. The full predicate still runs on candidates. |
+| Wide JOIN | Two joins project 1 KiB payloads. A simple column equality can use right-hand row positions directly, avoiding an intermediate copy and a second hash table. |
+| Temporary table point UPDATE | `point` includes copying the input into a temporary table and 100 updates by integer primary key. With no other unique keys, hits reuse the key positions and replace one row. Key changes and unsupported predicates take the general path. |
+| Joined UPDATE / DELETE | A statement-local position map or membership set replaces repeated target scans. Expected O(target + matches) for fixed-width keys, after the join. |
+| MERGE | Qualified exact-numeric equality uses target buckets in physical order. Expected O(target + source + candidate pairs); other predicates fall back to pairwise evaluation. |
+| Transaction replay | Batch changes use per-key slot queues and one stable compaction. Append-only batches skip the index. |
+| PIVOT | The grouping map records first-seen order on insertion. Group discovery is expected O(rows); computing cells still depends on pivot width. |
+
+Lock ordering, constraint checks, triggers and output materialization can add
+work beyond these steps. Wall-clock comparisons should use the same CPU
+allocation without concurrent builds.
+
+For a breakdown, set `NOELLE_PROFILE` before starting the example or server.
+The server needs info logging for `noelle_engine::executor::profile`. Profile
+logs can contain statement literals; keep real workloads and logs local.
+
+```bash
+NOELLE_PROFILE=1 target/release/examples/profile correlated 2>profile.log
+python3 tools/profile.py <profile.log
+```
+
+The summary ranks labels across requests by **inclusive** time. A statement
+includes its operators, and `from` includes joins, so do not add the rows.
+`rows=` is the phase cardinality per call. `peak_batch_ms` is the largest
+single report for a label, possibly many invocations. The engine emits the
+16 most expensive labels per request; totals exclude omitted labels. Statement
+labels are truncated, so similar SQL may share a label. Unset `NOELLE_PROFILE`
+when measuring wall time to exclude instrumentation and log output.
+
 ## Optional / future tooling
 
 - Secret scanning can be added to `just ci` when needed.

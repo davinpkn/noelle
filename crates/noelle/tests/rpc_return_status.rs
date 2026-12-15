@@ -12,6 +12,27 @@ use noelle_tds::token::token_id;
 use noelle_tds::types::type_id;
 use noelle_types::{SqlType, SqlValue};
 
+#[test]
+fn nonfatal_raises_emit_distinct_error_tokens_before_done() {
+    let engine = Engine::new();
+    let mut session = Session::new("master", "sa");
+    let outcome = engine.execute_dynamic_batch(
+        &mut session,
+        "RAISERROR('first',16,1); RAISERROR('second',16,2);",
+    );
+    let reply = encode_reply(&outcome, true);
+    let mut cursor = 0;
+    for msg in ["first", "second"] {
+        assert_eq!(reply[cursor], token_id::ERROR);
+        let length = usize::from(u16::from_le_bytes([reply[cursor + 1], reply[cursor + 2]]));
+        let payload = &reply[cursor + 3..cursor + 3 + length];
+        let text: Vec<_> = msg.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(payload.windows(text.len()).any(|bytes| bytes == text));
+        cursor += 3 + length;
+    }
+    assert_eq!(reply[cursor], token_id::DONE);
+}
+
 fn return_status(reply: &[u8]) -> Option<i32> {
     let position = reply
         .iter()

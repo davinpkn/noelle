@@ -19,6 +19,7 @@ pub mod type_id {
     pub const DATEN: u8 = 0x28;
     pub const TIMEN: u8 = 0x29;
     pub const DATETIME2N: u8 = 0x2A;
+    pub const DATETIMEOFFSETN: u8 = 0x2B;
     pub const INT1: u8 = 0x30;
     pub const BIT: u8 = 0x32;
     pub const INT2: u8 = 0x34;
@@ -808,6 +809,7 @@ pub fn read_typed_value(reader: &mut Reader<'_>) -> Result<(SqlType, SqlValue)> 
         type_id::DATEN => read_date(reader),
         type_id::TIMEN => read_time(reader),
         type_id::DATETIME2N => read_datetime2(reader),
+        type_id::DATETIMEOFFSETN => read_datetimeoffset(reader),
         type_id::GUIDN => read_guid(reader),
         type_id::BIGVARBIN => read_bigvarbin(reader),
         type_id::BIGVARCHAR => read_bigvarchar(reader, false),
@@ -1014,7 +1016,44 @@ fn read_datetime2(reader: &mut Reader<'_>) -> Result<(SqlType, SqlValue)> {
     ))
 }
 
+/// TDS encodes datetimeoffset as UTC date/time plus signed offset minutes.
+/// Binding to a datetime2 target keeps the original wall clock.
+fn read_datetimeoffset(reader: &mut Reader<'_>) -> Result<(SqlType, SqlValue)> {
+    let scale = reader.u8("datetimeoffset scale")?;
+    let len = reader.u8("datetimeoffset length")?;
+    let invalid = || TdsError::malformed("datetimeoffset", "invalid scale, length or value");
+    if scale > 7 || (len != 0 && len != time_len(scale) + 5) {
+        return Err(invalid());
+    }
+    let target = SqlType::DateTime2 { scale };
+    if len == 0 {
+        return Ok((target, SqlValue::Null));
+    }
+    let ticks = read_le_units(reader, usize::from(time_len(scale)), "datetimeoffset time")?;
+    let days = read_le_units(reader, 3, "datetimeoffset days")?;
+    let offset = i16::from_le_bytes(reader.array("datetimeoffset minutes")?);
+    if ticks >= 86_400 * 10_u64.pow(u32::from(scale))
+        || days > 3_652_058
+        || !(-840..=840).contains(&offset)
+    {
+        return Err(invalid());
+    }
+    let date = make_naive_date(i64::try_from(days).map_err(|_| invalid())?).ok_or_else(invalid)?;
+    let local = date
+        .and_time(scaled_units_to_time(ticks, scale))
+        .checked_add_signed(chrono::TimeDelta::minutes(i64::from(offset)))
+        .filter(|time| (1..=9999).contains(&chrono::Datelike::year(time)))
+        .ok_or_else(invalid)?;
+    Ok((target, SqlValue::DateTime(local)))
+}
+
 fn read_le_units(reader: &mut Reader<'_>, len: usize, context: &'static str) -> Result<u64> {
+    if len > 8 {
+        return Err(TdsError::malformed(
+            context,
+            "time length exceeds eight bytes",
+        ));
+    }
     let raw = reader.bytes(len, context)?;
     let mut value = 0_u64;
     for (index, byte) in raw.iter().enumerate() {
@@ -1269,6 +1308,33 @@ mod tests {
                 SqlValue::Decimal(Decimal::from_str_exact(expected).unwrap()),
                 "{value}"
             );
+        }
+    }
+
+    #[test]
+    fn datetimeoffset_rpc_values_preserve_wall_time_across_midnight() {
+        for (offset, expected) in [
+            (-180_i16, "0001-01-01 21:00:00"),
+            (330, "0001-01-02 05:30:00"),
+        ] {
+            let mut bytes = vec![0x2b, 7, 10, 0, 0, 0, 0, 0, 1, 0, 0];
+            bytes.extend_from_slice(&offset.to_le_bytes());
+            let (ty, value) = read_typed_value(&mut Reader::new(&bytes)).unwrap();
+            assert_eq!(ty, SqlType::DateTime2 { scale: 7 });
+            assert_eq!(
+                value,
+                SqlValue::DateTime(
+                    NaiveDateTime::parse_from_str(expected, "%Y-%m-%d %H:%M:%S").unwrap()
+                )
+            );
+        }
+        for bytes in [
+            &[0x2b, 8, 0][..],
+            &[0x2b, 7, 9],
+            &[0x2b, 0, 8, 0, 0, 0, 1, 0, 0, 73, 3],
+            &[0x29, 7, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ] {
+            assert!(read_typed_value(&mut Reader::new(bytes)).is_err());
         }
     }
 

@@ -136,11 +136,50 @@ fn wait_for_listener(server: &mut Server, port: u16) {
     }
 }
 
+#[test]
+fn positional_executesql_accepts_datetimeoffset_arguments() {
+    use noelle_tds::types::{write_type_info, write_value};
+    use noelle_types::{SqlType, SqlValue};
+
+    let (_server, port) = start_server(&example_schema());
+    let mut stream = login(port);
+    let mut payload = vec![0xff, 0xff, 10, 0, 0, 0];
+    for text in [
+        "SELECT DATEPART(hour, @statement) AS h",
+        "@statement datetimeoffset(7)",
+    ] {
+        payload.extend_from_slice(&[0, 0]);
+        let ty = SqlType::NVarChar { length: 128 };
+        write_type_info(&mut payload, ty, true);
+        write_value(&mut payload, ty, true, &SqlValue::String(text.into()));
+    }
+    payload.push(10);
+    payload.extend("@statement".encode_utf16().flat_map(u16::to_le_bytes));
+    // 0001-01-02 00:00 UTC, offset -03:00, i.e. 21:00 local the day before.
+    payload.extend_from_slice(&[0, 0x2b, 7, 10, 0, 0, 0, 0, 0, 1, 0, 0]);
+    payload.extend_from_slice(&(-180_i16).to_le_bytes());
+    send_message(&mut stream, PacketType::Rpc, &payload);
+    let reply = read_message(&mut stream);
+    let expected = query(
+        port,
+        "SELECT DATEPART(hour, CAST('20260101 21:00' AS datetime)) AS h",
+    );
+    assert_eq!(single_int_result(&expected).1, 21);
+    assert!(reply.starts_with(&expected), "{reply:?}");
+}
+
 /// Logs in and returns the one result-set reply payload.
+fn query(port: u16, sql: &str) -> Vec<u8> {
+    let mut stream = login(port);
+    let batch: Vec<u8> = sql.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    send_message(&mut stream, PacketType::SqlBatch, &batch);
+    read_message(&mut stream)
+}
+
 ///
 /// The client asks for `ENCRYPT_NOT_SUP`: this proof is about schema loading,
 /// not the TLS handshake (the interop harness drives the encrypted path).
-fn query(port: u16, sql: &str) -> Vec<u8> {
+fn login(port: u16) -> TcpStream {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server accepts a client");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -168,9 +207,7 @@ fn query(port: u16, sql: &str) -> Vec<u8> {
         "login must be acknowledged first"
     );
 
-    let batch: Vec<u8> = sql.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    send_message(&mut stream, PacketType::SqlBatch, &batch);
-    read_message(&mut stream)
+    stream
 }
 
 fn send_message(stream: &mut TcpStream, packet_type: PacketType, payload: &[u8]) {

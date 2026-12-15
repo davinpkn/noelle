@@ -229,6 +229,91 @@ fn inner_join() {
 }
 
 #[test]
+fn reversed_datetime_seek_bounds_match_no_rows() {
+    let result = run(&Engine::new(), "CREATE TABLE events (k int, t datetime);
+        INSERT INTO events SELECT TOP 20 1, CAST('20240102' AS datetime) FROM sys.all_columns;
+        SELECT k FROM events WHERE k = 1 AND t BETWEEN CAST('20240103' AS datetime) AND CAST('20240101' AS datetime)");
+    assert!(result.rows.is_empty());
+}
+
+#[test]
+fn correlated_apply_probes_both_keys_and_preserves_fanout() {
+    let engine = Engine::new();
+    let setup = engine.execute(
+        &mut session(),
+        "
+        CREATE TABLE items (a int, b int, label varchar(20));
+        INSERT INTO items SELECT 1, column_id, 'ignored' FROM sys.all_columns;
+        INSERT INTO items VALUES (1, 301, 'Team A'), (1, 301, 'team B'),
+            (2, 301, 'team C'), (1, 302, 'team D'), (1, NULL, 'team E');",
+    );
+    assert!(setup.error.is_none(), "{:?}", setup.error);
+    let result = run(&engine, "
+        SELECT d.id, x.label FROM (VALUES (1,1,301),(2,2,301),(3,1,302),(4,1,NULL),(5,2,302)) d(id,a,b)
+        OUTER APPLY (SELECT s.label FROM items s WHERE s.a=d.a AND d.b=s.b AND s.label LIKE 'team %') x");
+    assert_eq!(
+        result.rows,
+        [
+            vec![v(1), SqlValue::String("Team A".into())],
+            vec![v(1), SqlValue::String("team B".into())],
+            vec![v(2), SqlValue::String("team C".into())],
+            vec![v(3), SqlValue::String("team D".into())],
+            vec![v(4), SqlValue::Null],
+            vec![v(5), SqlValue::Null],
+        ]
+    );
+}
+
+#[test]
+fn indexed_left_join_preserves_nulls_duplicates_and_residuals() {
+    let engine = Engine::new();
+    let setup = engine.execute(
+        &mut session(),
+        "
+        CREATE TABLE matches (k int, n int);
+        INSERT INTO matches SELECT 0, column_id FROM sys.all_columns;
+        INSERT INTO matches VALUES (1, 20), (1, 10), (NULL, 30);",
+    );
+    assert!(setup.error.is_none(), "{:?}", setup.error);
+    let sql = "SELECT d.id, m.n FROM (VALUES (1,1),(2,NULL),(3,2),(4,1)) d(id,k)
+               LEFT JOIN matches m ON m.k=d.k";
+    let joined = run(&engine, sql);
+    assert_eq!(
+        joined.rows,
+        [
+            vec![v(1), v(20)],
+            vec![v(1), v(10)],
+            vec![v(2), SqlValue::Null],
+            vec![v(3), SqlValue::Null],
+            vec![v(4), v(20)],
+            vec![v(4), v(10)],
+        ]
+    );
+    let filtered = run(&engine, &format!("{sql} AND m.n=10"));
+    assert_eq!(
+        filtered.rows,
+        [
+            vec![v(1), v(10)],
+            vec![v(2), SqlValue::Null],
+            vec![v(3), SqlValue::Null],
+            vec![v(4), v(10)],
+        ]
+    );
+}
+
+#[test]
+fn column_metadata_retains_numeric_synonym() {
+    let engine = Engine::new();
+    let result = run(&engine, "CREATE TABLE amounts (a numeric(10,2), b decimal(10,2));
+        ALTER TABLE amounts ADD c numeric(18,0) NULL;
+        SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='amounts' ORDER BY ORDINAL_POSITION");
+    assert_eq!(
+        result.rows,
+        ["numeric", "decimal", "numeric"].map(|s| vec![SqlValue::String(s.into())])
+    );
+}
+
+#[test]
 fn apply_matches_lateral() {
     let engine = fixture();
 
@@ -879,6 +964,22 @@ fn join_kinds() {
 }
 
 #[test]
+fn narrow_and_wide_lookups_preserve_ambiguity_and_qualifiers() {
+    let engine = Engine::new();
+    let mut session = Session::new("demo", "sa");
+    for width in [1, 40] {
+        let fields = (1..width)
+            .map(|i| format!(", {i} AS c{i}"))
+            .collect::<String>();
+        let from = format!("FROM (SELECT 1 AS [Nóme]{fields}) a CROSS JOIN (SELECT 2 AS [NÓME]) b");
+        let result = run(&engine, &format!("SELECT b.[nóme], a.[nÓme] {from}"));
+        assert_eq!(result.rows, [vec![v(2), v(1)]]);
+        let ambiguous = engine.execute(&mut session, &format!("SELECT [nóme] {from}"));
+        assert_eq!(ambiguous.error.unwrap().number, 209);
+    }
+}
+
+#[test]
 fn star_distinct_and_qualified_names() {
     let engine = fixture();
     let all = run(&engine, "SELECT * FROM country ORDER BY id");
@@ -901,6 +1002,27 @@ fn star_distinct_and_qualified_names() {
     assert_eq!(distinct.rows.len(), 5);
     assert!(distinct.rows[0][0].is_null());
     assert_eq!(strings(&distinct, 0)[1..], ["1", "2", "3", "4"]);
+}
+
+#[test]
+fn maximum_key_survives_out_of_order_appends_replacements_and_rollback() {
+    let engine = Engine::new();
+    let mut session = Session::new("demo", "sa");
+    for (statement, expected) in [
+        ("CREATE TABLE ids (id int PRIMARY KEY)", 1),
+        ("INSERT INTO ids VALUES (5),(1)", 6),
+        ("INSERT INTO ids VALUES (3)", 6),
+        ("BEGIN TRAN; INSERT INTO ids VALUES (10)", 11),
+        ("ROLLBACK TRAN", 6),
+        ("UPDATE ids SET id=2 WHERE id=5", 4),
+        ("DELETE FROM ids WHERE id=3", 3),
+        ("TRUNCATE TABLE ids", 1),
+    ] {
+        let outcome = engine.execute(&mut session, statement);
+        assert!(outcome.error.is_none(), "{statement}: {:?}", outcome.error);
+        let next = engine.execute(&mut session, "SELECT ISNULL(MAX(id), 0) + 1 FROM ids");
+        assert_eq!(next.result_sets[0].rows, [vec![v(expected)]], "{statement}");
+    }
 }
 
 #[test]
@@ -1450,6 +1572,35 @@ fn times_convert_and_anchor_at_1900() {
             "SELECT CONVERT(VARCHAR(5), CONVERT(TIME, '07:05'))"
         ),
         SqlValue::String("07:05".to_owned())
+    );
+}
+
+#[test]
+fn offset_can_name_a_derived_table_before_order_by() {
+    let result = run(
+        &Engine::new(),
+        "SELECT offset.n FROM (VALUES (-1),(0),(1)) offset(n)
+        WHERE offset.n >= 0 ORDER BY offset.n OFFSET 1 ROWS",
+    );
+    assert_eq!(result.rows, [vec![SqlValue::Int(1)]]);
+    let result = run(
+        &Engine::new(),
+        "SELECT DATEADD(day, offset.n, CAST('20260101' AS datetime))
+        FROM (VALUES (-1),(0),(1)) offset(n)",
+    );
+    assert_eq!(result.rows.len(), 3);
+}
+
+#[test]
+fn convert_preserves_window_rank() {
+    let result = run(
+        &Engine::new(),
+        "SELECT CONVERT(varchar(11), DENSE_RANK() OVER (ORDER BY t.n))
+        FROM (VALUES (2),(2),(1)) t(n) ORDER BY t.n",
+    );
+    assert_eq!(
+        result.rows,
+        ["1", "2", "2"].map(|s| vec![SqlValue::String(s.into())])
     );
 }
 
@@ -2155,6 +2306,27 @@ fn a_bounded_char_convert_truncates_the_style() {
 }
 
 #[test]
+fn restored_databases_do_not_share_key_positions_after_diverging() {
+    let engine = Engine::new();
+    let mut session = Session::new("demo", "sa");
+    for sql in [
+        "CREATE TABLE ids (id int PRIMARY KEY)",
+        "INSERT INTO ids VALUES (1)",
+        "BACKUP DATABASE demo TO DISK = N'ids.bak' WITH COPY_ONLY, INIT",
+        "RESTORE DATABASE branch FROM DISK = N'ids.bak' WITH REPLACE",
+        "UPDATE ids SET id=2 WHERE id=1",
+    ] {
+        let result = engine.execute(&mut session, sql);
+        assert!(result.error.is_none(), "{sql}: {:?}", result.error);
+    }
+    for (database, key) in [("demo", 2), ("branch", 1)] {
+        session.database = database.into();
+        let result = engine.execute(&mut session, &format!("INSERT INTO ids VALUES ({key})"));
+        assert_eq!(result.error.map(|e| e.number), Some(2627), "{database}");
+    }
+}
+
+#[test]
 fn backup_and_restore_clone_a_database() {
     let engine = Engine::new();
     let mut session = Session::new("demo", "sa");
@@ -2286,6 +2458,19 @@ fn update_can_qualify_the_assignment_with_the_target_alias() {
         outcome.result_sets[0].rows,
         vec![vec![SqlValue::Int(1)], vec![SqlValue::Int(2)]]
     );
+}
+
+#[test]
+fn style_twelve_formats_dates_in_not_in_predicates() {
+    let result = run(
+        &Engine::new(),
+        "
+        CREATE TABLE days (d datetime);
+        INSERT INTO days VALUES ('20251115'),('20260103');
+        SELECT CONVERT(char(6),d,12) FROM days
+        WHERE CONVERT(char(6),d,12) NOT IN (SELECT '251115');",
+    );
+    assert_eq!(result.rows, [vec![SqlValue::String("260103".into())]]);
 }
 
 #[test]

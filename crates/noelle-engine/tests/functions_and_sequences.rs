@@ -150,6 +150,23 @@ fn doomed_transaction_rejects_writes_but_allows_table_variables() {
 }
 
 #[test]
+fn dynamic_xact_abort_does_not_leak_to_the_next_request() {
+    let engine = Engine::new();
+    let mut session = Session::new("demo", "sa");
+    assert!(
+        engine
+            .execute_dynamic_batch(&mut session, "SET XACT_ABORT ON")
+            .error
+            .is_none()
+    );
+    engine.begin_transaction(&mut session);
+    let out = engine.execute_dynamic_batch(&mut session, "SELECT 1 / 0");
+    assert_eq!(out.error.unwrap().number, 8134);
+    assert_eq!(session.transaction_count, 1);
+    engine.rollback_transaction(&mut session).unwrap();
+}
+
+#[test]
 fn xact_abort_on_dooms_transaction_in_try_and_rolls_back_outside_try() {
     let engine = Engine::new();
     let mut session = Session::new("demo", "sa");

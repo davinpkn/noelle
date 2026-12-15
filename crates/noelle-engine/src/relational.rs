@@ -80,8 +80,33 @@ impl Relation {
         }
     }
 
-    /// The positions of the fields named `name`, already normalised.
-    fn fields_named(&self, name: &str) -> Vec<usize> {
+    /// Resolve without cloning a vector of candidates for every row.
+    pub(crate) fn field_index(
+        &self,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Result<Option<usize>, EngineError> {
+        // Correlated seeks frequently yield zero or one row. Building a map
+        // and one Vec per column costs more than a few direct comparisons.
+        let qualified = |index: &usize| {
+            qualifier.is_none_or(|q| {
+                self.fields[*index]
+                    .qualifier
+                    .as_deref()
+                    .is_some_and(|owner| qualifier_equals(owner, q))
+            })
+        };
+        if self.fields.len() <= 8 || (self.rows.len() <= 1 && self.fields.len() <= 32) {
+            let mut matches = (0..self.fields.len())
+                .filter(|&i| identifiers_equal(&self.fields[i].name, name))
+                .filter(qualified);
+            let first = matches.next();
+            return if matches.next().is_some() {
+                Err(ambiguous_column(name))
+            } else {
+                Ok(first)
+            };
+        }
         let build = || {
             let mut map: HashMap<String, Vec<usize>> = HashMap::with_capacity(self.fields.len());
             for (index, field) in self.fields.iter().enumerate() {
@@ -90,12 +115,22 @@ impl Relation {
             (self.fields.len(), map)
         };
         let (count, map) = self.names.0.get_or_init(build);
-        if *count == self.fields.len() {
-            return map.get(name).cloned().unwrap_or_default();
+        let rebuilt;
+        let map = if *count == self.fields.len() {
+            map
+        } else {
+            rebuilt = build();
+            &rebuilt.1
+        };
+        let Some(indices) = map.get(&normalize(name)) else {
+            return Ok(None);
+        };
+        let mut matches = indices.iter().copied().filter(qualified);
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err(ambiguous_column(name));
         }
-        // The fields changed after the index was built.
-        let (_, map) = build();
-        map.get(name).cloned().unwrap_or_default()
+        Ok(first)
     }
 }
 
@@ -109,6 +144,15 @@ impl Relation {
     }
 
     fn from_table(alias: Option<&str>, name: &str, table: &crate::catalog::Table) -> Self {
+        Self::table_with_rows(alias, name, table, table.rows.clone())
+    }
+
+    fn table_with_rows(
+        alias: Option<&str>,
+        name: &str,
+        table: &crate::catalog::Table,
+        rows: Vec<Vec<SqlValue>>,
+    ) -> Self {
         // `FROM dbo.airport` exposes the table as `airport`, not `dbo.airport`.
         let object = name.rsplit_once('.').map_or(name, |(_, object)| object);
         let qualifier = alias.unwrap_or(object).to_owned();
@@ -123,7 +167,7 @@ impl Relation {
                     data_type: column.data_type,
                 })
                 .collect(),
-            rows: table.rows.clone(),
+            rows,
         }
     }
 
@@ -203,7 +247,7 @@ struct Ctx<'a> {
     /// The `WHERE` conjuncts of the innermost `SELECT`. A reader only waits
     /// on another session's locked row when the row could pass them, and a
     /// scan seeks on an equality among them.
-    filters: Option<Rc<Vec<Expr>>>,
+    filters: Option<Rc<Vec<&'a Expr>>>,
     /// The names the innermost `SELECT`'s `FROM` exposes. A seek value must
     /// not come from one of them: those rows are not bound yet.
     from_names: Rc<Vec<String>>,
@@ -222,7 +266,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn with_filters(&self, selection: Option<&Expr>, from: &[TableWithJoins]) -> Self {
+    fn with_filters(&self, selection: Option<&'a Expr>, from: &[TableWithJoins]) -> Self {
         let mut next = self.clone();
         let mut names = Vec::new();
         for item in from {
@@ -232,7 +276,7 @@ impl<'a> Ctx<'a> {
         next.filters = selection.map(|selection| {
             let mut conjuncts = Vec::new();
             collect_conjuncts(selection, &mut conjuncts);
-            Rc::new(conjuncts.into_iter().cloned().collect())
+            Rc::new(conjuncts)
         });
         next
     }
@@ -457,6 +501,7 @@ pub(crate) fn eval_row(
 /// A hash index on one column of a base table: normalised key to row
 /// positions.
 type SeekIndex = HashMap<String, Vec<usize>>;
+type SeekColumns = (String, usize, Option<usize>);
 
 /// A hash index on an equality column, with each bucket ordered by a second
 /// date/time column so a correlated `col = ? AND dt BETWEEN ? AND ?` can
@@ -487,7 +532,7 @@ struct QueryExecutor<'a> {
     /// Indexes built for equality seeks during this statement. The catalog
     /// cannot change while a statement runs, so they stay valid until it ends;
     /// a correlated subquery re-run per outer row reuses them.
-    seek_indexes: std::cell::RefCell<HashMap<(String, usize), Rc<SeekIndex>>>,
+    seek_indexes: std::cell::RefCell<HashMap<SeekColumns, Rc<SeekIndex>>>,
     /// Range indexes built for equality-plus-date-range seeks, keyed by the
     /// table and its two columns. Like `seek_indexes`, they last one statement.
     range_indexes: std::cell::RefCell<HashMap<(String, usize, usize), Rc<RangeSeekIndex>>>,
@@ -516,18 +561,18 @@ impl<'a> QueryExecutor<'a> {
     // -----------------------------------------------------------------------
 
     fn execute_query(&self, ctx: &Ctx<'_>, query: &Query) -> Result<Relation, EngineError> {
-        let mut ctes = (*ctx.ctes).clone();
+        // Correlated queries run once per outer row. Share the enclosing
+        // relations until a local WITH actually extends their scope.
+        let mut ctx = ctx.clone();
         for cte in &query.with {
-            let visible = ctx.with_ctes(Rc::new(ctes.clone()));
             let started = std::time::Instant::now();
-            let relation = self.execute_cte(&visible, cte)?;
+            let relation = self.execute_cte(&ctx, cte)?;
             crate::executor::profile::record_operator(
                 || format!("cte {}", cte.name),
                 started.elapsed(),
             );
-            ctes.push((normalize(&cte.name), relation));
+            Rc::make_mut(&mut ctx.ctes).push((normalize(&cte.name), relation));
         }
-        let ctx = ctx.with_ctes(Rc::new(ctes));
 
         let relation = match &query.body {
             SetExpr::Select(select) => self.execute_select(&ctx, select, &query.order_by)?,
@@ -688,6 +733,101 @@ impl<'a> QueryExecutor<'a> {
     // SELECT blocks
     // -----------------------------------------------------------------------
 
+    /// For an unfiltered MAX on a single numeric primary key the winning
+    /// row suffices. Leave scalar evaluation, empty input and typing to the
+    /// normal aggregate path, and check locks over the entire input first.
+    fn maximum_key_source(
+        &self,
+        ctx: &Ctx<'_>,
+        select: &Select,
+    ) -> Result<Option<Relation>, EngineError> {
+        let ([item], [from]) = (select.projection.as_slice(), select.from.as_slice()) else {
+            return Ok(None);
+        };
+        if select.selection.is_some()
+            || select.having.is_some()
+            || !select.group_by.is_empty()
+            || !from.joins.is_empty()
+            || select.top.is_some()
+        {
+            return Ok(None);
+        }
+        let mut expr = &item.expr;
+        if let Expr::Binary {
+            op: BinaryOp::Add,
+            left,
+            right,
+        } = expr
+            && matches!(right.as_ref(), Expr::Literal(_))
+        {
+            expr = left;
+        }
+        if let Expr::Function {
+            name,
+            args,
+            over: None,
+            ..
+        } = expr
+            && name.eq_ignore_ascii_case("ISNULL")
+            && let [value, Expr::Literal(_)] = args.as_slice()
+        {
+            expr = value;
+        }
+        let Expr::Function {
+            name: function,
+            args,
+            over: None,
+            within_group,
+            ..
+        } = expr
+        else {
+            return Ok(None);
+        };
+        let TableFactor::Table { name, alias, hints } = &from.relation else {
+            return Ok(None);
+        };
+        if !function.eq_ignore_ascii_case("MAX")
+            || !within_group.is_empty()
+            || ctx.lookup_cte(name).is_some()
+            || ctx.session.trigger_table(name).is_some()
+            || ctx.session.temp_table(name).is_some()
+            || crate::executor::is_table_variable(name)
+        {
+            return Ok(None);
+        }
+        let ([Expr::Identifier(column)], Some(table)) =
+            (args.as_slice(), self.database.table(name))
+        else {
+            return Ok(None);
+        };
+        let Some(index) = table.column_index(column) else {
+            return Ok(None);
+        };
+        if !table.primary_key.as_ref().is_some_and(
+            |key| matches!(key.columns.as_slice(), [key] if identifiers_equal(key, column)),
+        ) || !matches!(
+            table.columns[index].data_type,
+            SqlType::TinyInt
+                | SqlType::SmallInt
+                | SqlType::Int
+                | SqlType::BigInt
+                | SqlType::Decimal { .. }
+        ) {
+            return Ok(None);
+        }
+        self.check_read_locks(ctx, alias.as_deref().unwrap_or(name), table, hints, None)?;
+        crate::activity::add_reads(ctx.session.id, scan_pages(table));
+        let winner = table.maximum_key_row(index, |a, b| {
+            compare_values(a, b) == Some(Ordering::Greater)
+        });
+        Ok(Some(Relation::table_with_rows(
+            alias.as_deref(),
+            name,
+            table,
+            winner.into_iter().cloned().collect(),
+        )))
+    }
+
     fn execute_select(
         &self,
         ctx: &Ctx<'_>,
@@ -703,12 +843,20 @@ impl<'a> QueryExecutor<'a> {
         // eight comma-separated items cannot afford.
         let cross_limit = self.cross_join_top_limit(ctx, select, order_by)?;
         let scan_ctx = ctx.with_filters(select.selection.as_ref(), &select.from);
-        let (source, selection) = self.execute_from_with_predicate(
-            &scan_ctx,
-            &select.from,
-            select.selection.as_ref(),
-            cross_limit,
-        )?;
+        let from_timer = crate::executor::profile::start();
+        let (source, selection) = if order_by.is_empty()
+            && let Some(source) = self.maximum_key_source(&scan_ctx, select)?
+        {
+            (source, None)
+        } else {
+            self.execute_from_with_predicate(
+                &scan_ctx,
+                &select.from,
+                select.selection.as_ref(),
+                cross_limit,
+            )?
+        };
+        crate::executor::profile::finish(from_timer, "from", source.rows.len());
 
         let source = match &selection {
             Some(predicate) => {
@@ -790,12 +938,10 @@ impl<'a> QueryExecutor<'a> {
         let windows = if windows.is_empty() {
             None
         } else {
-            Some(Rc::new(self.compute_windows(
-                ctx,
-                &source,
-                groups.as_deref(),
-                &windows,
-            )?))
+            let timer = crate::executor::profile::start();
+            let values = self.compute_windows(ctx, &source, groups.as_deref(), &windows)?;
+            crate::executor::profile::finish(timer, "windows", source.rows.len());
+            Some(Rc::new(values))
         };
         let type_frame = Frame {
             relation: &source,
@@ -807,6 +953,7 @@ impl<'a> QueryExecutor<'a> {
         let projection = self.build_projection(&type_ctx, &source, select)?;
 
         let count = logical_count(&source, groups.as_deref());
+        let project_timer = crate::executor::profile::start();
         let mut projected: Vec<ProjectedRow> = Vec::with_capacity(count);
         for index in 0..count {
             let frame = logical_frame(&source, groups.as_deref(), index);
@@ -818,6 +965,7 @@ impl<'a> QueryExecutor<'a> {
             let keys = self.order_keys(&row_ctx, &values, &projection, order_by)?;
             projected.push(ProjectedRow { values, keys });
         }
+        crate::executor::profile::finish(project_timer, "projection", count);
 
         if select.distinct {
             let mut seen = HashSet::new();
@@ -918,7 +1066,7 @@ impl<'a> QueryExecutor<'a> {
         &self,
         ctx: &Ctx<'_>,
         values: &[SqlValue],
-        projection: &[ProjectionItem],
+        projection: &[ProjectionItem<'_>],
         order_by: &[OrderByExpr],
     ) -> Result<Vec<SqlValue>, EngineError> {
         let mut keys = Vec::with_capacity(order_by.len());
@@ -1022,6 +1170,7 @@ impl<'a> QueryExecutor<'a> {
         };
         if top.percent
             || top.with_ties
+            || !matches!(top.quantity, Expr::Literal(_) | Expr::Variable(_))
             || select.selection.is_some()
             || !select.group_by.is_empty()
             || select.having.is_some()
@@ -1060,11 +1209,12 @@ impl<'a> QueryExecutor<'a> {
                 items.push(Err(item));
             }
         }
-        let Some(selection) = selection else {
-            return Ok((self.execute_from(ctx, from)?, None));
-        };
         let mut remaining = Vec::new();
-        collect_conjuncts(selection, &mut remaining);
+        if let Some(selection) = selection {
+            collect_conjuncts(selection, &mut remaining);
+        } else if cross_limit.is_none() {
+            return Ok((self.execute_from(ctx, from)?, None));
+        }
         let mut relation: Option<Relation> = None;
         for item in items {
             let right = match item {
@@ -1132,7 +1282,8 @@ impl<'a> QueryExecutor<'a> {
         relation: Relation,
         conjuncts: &[&Expr],
     ) -> Result<Relation, EngineError> {
-        let Some(predicate) = and_all(conjuncts) else {
+        let combined = (conjuncts.len() > 1).then(|| and_all(conjuncts)).flatten();
+        let Some(predicate) = combined.as_ref().or_else(|| conjuncts.first().copied()) else {
             return Ok(relation);
         };
         let frame = Frame {
@@ -1156,7 +1307,7 @@ impl<'a> QueryExecutor<'a> {
                 ordinal: 0,
                 group: None,
             };
-            let _ = self.eval(&ctx.with_frame(probe_frame).with_last_row(0), &predicate)?;
+            let _ = self.eval(&ctx.with_frame(probe_frame).with_last_row(0), predicate)?;
         }
         let mut keep = Vec::with_capacity(relation.rows.len());
         for index in 0..relation.rows.len() {
@@ -1164,7 +1315,7 @@ impl<'a> QueryExecutor<'a> {
                 return Err(EngineError::cancelled());
             }
             keep.push(
-                self.eval(&filter_ctx.with_last_row(index), &predicate)?
+                self.eval(&filter_ctx.with_last_row(index), predicate)?
                     .as_sql_bool()
                     == Some(true),
             );
@@ -1233,17 +1384,7 @@ impl<'a> QueryExecutor<'a> {
                 ctx.session.id,
                 2 + pages_for(table, rows.len()).saturating_sub(1),
             );
-            let mut relation = Relation::from_table(
-                alias,
-                name,
-                &crate::catalog::Table::new(
-                    table.schema.clone(),
-                    table.name.clone(),
-                    table.columns.clone(),
-                ),
-            );
-            relation.rows = rows;
-            return relation;
+            return Relation::table_with_rows(alias, name, table, rows);
         }
         crate::activity::add_reads(ctx.session.id, scan_pages(table));
         Relation::from_table(alias, name, table)
@@ -1596,17 +1737,7 @@ impl<'a> QueryExecutor<'a> {
                 ctx.session.id,
                 2 + pages_for(table, rows.len()).saturating_sub(1),
             );
-            let mut relation = Relation::from_table(
-                alias,
-                name,
-                &crate::catalog::Table::new(
-                    table.schema.clone(),
-                    table.name.clone(),
-                    table.columns.clone(),
-                ),
-            );
-            relation.rows = rows;
-            return relation;
+            return Relation::table_with_rows(alias, name, table, rows);
         }
         crate::activity::add_reads(ctx.session.id, scan_pages(table));
         Relation::from_table(alias, name, table)
@@ -1626,7 +1757,7 @@ impl<'a> QueryExecutor<'a> {
         if table.rows.len() < 16 {
             return None;
         }
-        for conjunct in filters.iter() {
+        for (offset, conjunct) in filters.iter().enumerate() {
             let Expr::Binary {
                 op: BinaryOp::Equal,
                 left,
@@ -1656,7 +1787,54 @@ impl<'a> QueryExecutor<'a> {
                 if let Some(rows) = self.range_seek(ctx, qualifier, table, index, &key) {
                     return Some(rows);
                 }
-                let index = self.seek_index(table, index);
+                // A low-cardinality first key can leave almost the entire
+                // table to scan per outer row. Use a second equality when
+                // both are bound before the inner scan. Never evaluate an
+                // extra function or subquery to discover a key.
+                let mut key = key;
+                let mut second = None;
+                if !ctx.frames.is_empty() {
+                    'next: for other in &filters[offset + 1..] {
+                        let Expr::Binary {
+                            op: BinaryOp::Equal,
+                            left,
+                            right,
+                        } = other
+                        else {
+                            continue;
+                        };
+                        for (candidate, bound) in [(left, right), (right, left)] {
+                            let Some(column) = self.seek_column(qualifier, table, candidate) else {
+                                continue;
+                            };
+                            if column == index
+                                || !matches!(
+                                    bound.as_ref(),
+                                    Expr::CompoundIdentifier(_)
+                                        | Expr::Variable(_)
+                                        | Expr::Literal(_)
+                                )
+                                || !self.independent_of_from(ctx, bound)
+                            {
+                                continue;
+                            }
+                            let Ok(value) = self.eval(ctx, bound) else {
+                                continue;
+                            };
+                            if !same_family(table.columns[column].data_type, &value) {
+                                continue;
+                            }
+                            let Some(part) = join_key_value(&value) else {
+                                continue;
+                            };
+                            key.push('\u{1f}');
+                            key.push_str(&part);
+                            second = Some(column);
+                            break 'next;
+                        }
+                    }
+                }
+                let index = self.seek_index(table, index, second);
                 return Some(
                     index
                         .get(&key)
@@ -1721,6 +1899,9 @@ impl<'a> QueryExecutor<'a> {
             };
             let start = bucket.partition_point(|(value, _)| *value < low);
             let end = bucket.partition_point(|(value, _)| *value <= high);
+            if start >= end {
+                return Some(Vec::new());
+            }
             return Some(
                 bucket[start..end]
                     .iter()
@@ -1842,14 +2023,26 @@ impl<'a> QueryExecutor<'a> {
                 .map(|timestamp| timestamp.and_utc().timestamp_micros()),
         }
     }
-    fn seek_index(&self, table: &crate::catalog::Table, column: usize) -> Rc<SeekIndex> {
-        let key = (table.qualified_name(), column);
+    fn seek_index(
+        &self,
+        table: &crate::catalog::Table,
+        column: usize,
+        second: Option<usize>,
+    ) -> Rc<SeekIndex> {
+        let key = (table.qualified_name(), column, second);
         if let Some(index) = self.seek_indexes.borrow().get(&key) {
             return Rc::clone(index);
         }
         let mut index: SeekIndex = HashMap::new();
         for (position, row) in table.rows.iter().enumerate() {
-            if let Some(value) = row.get(column).and_then(join_key_value) {
+            if let Some(mut value) = row.get(column).and_then(join_key_value) {
+                if let Some(other) = second {
+                    let Some(part) = row.get(other).and_then(join_key_value) else {
+                        continue;
+                    };
+                    value.push('\u{1f}');
+                    value.push_str(&part);
+                }
                 index.entry(value).or_default().push(position);
             }
         }
@@ -2160,18 +2353,10 @@ impl<'a> QueryExecutor<'a> {
             JoinOperator::CrossApply => self.execute_apply(ctx, left, &join.relation, false),
             JoinOperator::OuterApply => self.execute_apply(ctx, left, &join.relation, true),
             JoinOperator::Inner(constraint) => {
-                let right = match self.probe_join_side(ctx, &left, &join.relation, constraint)? {
-                    Some(right) => right,
-                    None => self.execute_table_factor(ctx, &join.relation)?,
-                };
-                self.join_on(ctx, left, right, constraint, JoinKind::Inner)
+                self.join_table(ctx, left, &join.relation, constraint, JoinKind::Inner)
             }
             JoinOperator::Left(constraint) => {
-                let right = match self.probe_join_side(ctx, &left, &join.relation, constraint)? {
-                    Some(right) => right,
-                    None => self.execute_table_factor(ctx, &join.relation)?,
-                };
-                self.join_on(ctx, left, right, constraint, JoinKind::Left)
+                self.join_table(ctx, left, &join.relation, constraint, JoinKind::Left)
             }
             JoinOperator::Right(constraint) => {
                 let right = self.execute_table_factor(ctx, &join.relation)?;
@@ -2187,33 +2372,38 @@ impl<'a> QueryExecutor<'a> {
     /// The right side of an inner or left join, read through an index probe:
     /// only the base-table rows whose `ON` equality column matches some left
     /// row's value. Rows outside that set cannot satisfy the `ON`, so the join
-    /// over them gives the same result as over the whole table; the full `ON`
-    /// still runs in [`Self::join_on`].
+    /// over them gives the same result as over the whole table. Compound
+    /// predicates still run in full in [`Self::join_on`].
     ///
     /// Logical reads are what SQL Server's optimizer would pick: one probe
     /// per left row (two index pages each) or a scan, whichever is cheaper.
-    fn probe_join_side(
+    fn join_table(
         &self,
         ctx: &Ctx<'_>,
-        left: &Relation,
+        left: Relation,
         factor: &TableFactor,
         constraint: &JoinConstraint,
-    ) -> Result<Option<Relation>, EngineError> {
+        kind: JoinKind,
+    ) -> Result<Relation, EngineError> {
+        let fallback = |left| {
+            let right = self.execute_table_factor(ctx, factor)?;
+            self.join_on(ctx, left, right, constraint, kind)
+        };
         let TableFactor::Table { name, alias, hints } = factor else {
-            return Ok(None);
+            return fallback(left);
         };
         let JoinConstraint::On(on) = constraint else {
-            return Ok(None);
+            return fallback(left);
         };
         if ctx.lookup_cte(name).is_some()
             || ctx.session.trigger_table(name).is_some()
             || crate::executor::is_table_variable(name)
             || ctx.session.temp_table(name).is_some()
         {
-            return Ok(None);
+            return fallback(left);
         }
         let Some(table) = self.database.table(name) else {
-            return Ok(None);
+            return fallback(left);
         };
         // A small table is read whole, as SQL Server scans it; its lock
         // check still only meets the rows the join's keys reach.
@@ -2239,95 +2429,121 @@ impl<'a> QueryExecutor<'a> {
                     let column = self.seek_column(exposed, table, column_side)?;
                     let mentions_right = expression_references(value_side, exposed)
                         || matches!(value_side.as_ref(), Expr::Identifier(name) if table.column_index(name).is_some());
-                    (!mentions_right && resolves_over(value_side, &[left]))
+                    (!mentions_right && resolves_over(value_side, &[&left]))
                         .then_some((column, value_side.as_ref()))
                 })
         });
         let Some((column, value_expr)) = probe else {
-            return Ok(None);
+            return fallback(left);
         };
         let qualifier = alias.as_deref().unwrap_or(name.as_str());
-        let mut probe_keys = HashSet::new();
-        for row in 0..left.rows.len() {
-            let frame = Frame {
-                relation: left,
-                row,
-                ordinal: row,
-                group: None,
+        // A qualified column equality needs no materialized right relation
+        // or second hash table. Keep the original left-major order and
+        // compare the actual values, since the hash is only a candidate key.
+        let direct = match (on, value_expr) {
+            (
+                Expr::Binary {
+                    op: BinaryOp::Equal,
+                    ..
+                },
+                Expr::CompoundIdentifier(parts),
+            ) if parts.len() == 2 => left.field_index(Some(&parts[0]), &parts[1])?,
+            _ => None,
+        };
+        let mut keys = Vec::with_capacity(left.rows.len());
+        for (row, values) in left.rows.iter().enumerate() {
+            let key = if let Some(position) = direct {
+                join_key_value(&values[position])
+            } else {
+                let frame = Frame {
+                    relation: &left,
+                    row,
+                    ordinal: row,
+                    group: None,
+                };
+                join_key_value(&self.eval(&ctx.with_frame(frame), value_expr)?)
             };
-            let value = self.eval(&ctx.with_frame(frame), value_expr)?;
-            if let Some(key) = join_key_value(&value) {
-                probe_keys.insert(key);
-            }
+            keys.push(key);
         }
-        // A nested loop driven by the left side only reaches the rows its
-        // keys name, so another session's lock on any other row does not
-        // block this read.
+        let probe_keys: HashSet<&str> = keys.iter().filter_map(Option::as_deref).collect();
         let reachable = |row: &[SqlValue]| {
             row.get(column)
                 .and_then(join_key_value)
-                .is_some_and(|key| probe_keys.contains(&key))
+                .is_some_and(|key| probe_keys.contains(key.as_str()))
         };
         self.check_read_locks(ctx, qualifier, table, hints, Some(&reachable))?;
-        if small {
-            return Ok(Some(self.read_base_table(
-                ctx,
-                alias.as_deref(),
-                name,
-                table,
-            )));
-        }
-        // A `WHERE` equality with a fixed value is narrower than one probe
-        // per left row.
         if let Some(rows) = self.seek(ctx, exposed, table) {
             crate::activity::add_reads(
                 ctx.session.id,
                 2 + pages_for(table, rows.len()).saturating_sub(1),
             );
-            let mut relation = Relation::from_table(
-                alias.as_deref(),
-                name,
-                &crate::catalog::Table::new(
-                    table.schema.clone(),
-                    table.name.clone(),
-                    table.columns.clone(),
-                ),
-            );
-            relation.rows = rows;
-            return Ok(Some(relation));
+            let right = Relation::table_with_rows(alias.as_deref(), name, table, rows);
+            return self.join_on(ctx, left, right, constraint, kind);
         }
-        let index = self.seek_index(table, column);
-        let mut positions = std::collections::BTreeSet::new();
-        for key in &probe_keys {
-            if let Some(found) = index.get(key) {
-                positions.extend(found.iter().copied());
-            }
-        }
-        let probes = 2 * left.rows.len() + pages_for(table, positions.len());
-        // An index that leads with the column makes SQL Server's plan a
-        // nested loop of seeks, each costing its pages; without one it scans
-        // when that is cheaper.
-        let reads = if leads_an_index(table, column) {
-            probes
+        let index = self.seek_index(table, column, None);
+        let reads = if small {
+            scan_pages(table)
         } else {
-            probes.min(scan_pages(table))
+            let count = probe_keys
+                .iter()
+                .filter_map(|key| index.get(*key))
+                .map(Vec::len)
+                .sum();
+            let probes = 2 * left.rows.len() + pages_for(table, count);
+            if leads_an_index(table, column) {
+                probes
+            } else {
+                probes.min(scan_pages(table))
+            }
         };
-        tracing::trace!(table = %table.name, reads, left = left.rows.len(), "probe");
         crate::activity::add_reads(ctx.session.id, reads);
-        let mut relation = Relation::from_table(
-            alias.as_deref(),
-            name,
-            &crate::catalog::Table::new(
-                table.schema.clone(),
-                table.name.clone(),
-                table.columns.clone(),
-            ),
-        );
-        relation.rows = positions
-            .into_iter()
-            .map(|position| table.rows[position].clone())
-            .collect();
-        Ok(Some(relation))
+        let mut right = Relation::table_with_rows(alias.as_deref(), name, table, Vec::new());
+        if let Some(position) = direct {
+            let fields = combined_fields(&left, &right);
+            let mut rows = Vec::with_capacity(left.rows.len());
+            for (mut row, key) in left.rows.into_iter().zip(keys) {
+                let mut found = key
+                    .as_ref()
+                    .and_then(|key| index.get(key))
+                    .into_iter()
+                    .flatten()
+                    .filter(|i| {
+                        compare_values(&row[position], &table.rows[**i][column])
+                            == Some(Ordering::Equal)
+                    })
+                    .peekable();
+                if found.peek().is_none() && kind == JoinKind::Left {
+                    row.resize(fields.len(), SqlValue::Null);
+                    rows.push(row);
+                    continue;
+                }
+                while let Some(&i) = found.next() {
+                    if found.peek().is_none() {
+                        row.extend(table.rows[i].iter().cloned());
+                        rows.push(row);
+                        break;
+                    }
+                    rows.push(combined_row(&row, &table.rows[i]));
+                }
+            }
+            return Ok(Relation::from_fields(fields, rows));
+        }
+        if small {
+            right.rows = table.rows.clone();
+        } else {
+            let mut positions = Vec::new();
+            for key in probe_keys {
+                if let Some(found) = index.get(key) {
+                    positions.extend(found.iter().copied());
+                }
+            }
+            positions.sort_unstable();
+            right.rows = positions
+                .into_iter()
+                .map(|i| table.rows[i].clone())
+                .collect();
+        }
+        self.join_on(ctx, left, right, constraint, kind)
     }
 
     /// Nested-loop join for the four comparison joins. Column order is always
@@ -2516,7 +2732,7 @@ impl<'a> QueryExecutor<'a> {
     fn execute_apply(
         &self,
         ctx: &Ctx<'_>,
-        left: Relation,
+        mut left: Relation,
         factor: &TableFactor,
         outer: bool,
     ) -> Result<Relation, EngineError> {
@@ -2542,8 +2758,8 @@ impl<'a> QueryExecutor<'a> {
         }
 
         let mut fields: Option<Vec<Field>> = None;
-        let mut rows = Vec::new();
-        for (index, left_row) in left.rows.iter().enumerate() {
+        let mut rows = Vec::with_capacity(left.rows.len());
+        for index in 0..left.rows.len() {
             let frame = Frame {
                 relation: &left,
                 row: index,
@@ -2551,18 +2767,24 @@ impl<'a> QueryExecutor<'a> {
                 group: None,
             };
             let row_ctx = ctx.with_frame(frame);
-            let right = self.execute_table_factor(&row_ctx, factor)?;
+            let mut right = self.execute_table_factor(&row_ctx, factor)?;
             if fields.is_none() {
                 fields = Some(combined_fields(&left, &right));
             }
-            if right.rows.is_empty() {
-                if outer {
-                    rows.push(combined_row(left_row, &null_row(right.fields.len())));
+            // The lateral query has finished reading this row. Only fan-out
+            // requires copies; the common TOP 1 / aggregate case moves both.
+            let mut left_row = std::mem::take(&mut left.rows[index]);
+            if let Some(last) = right.rows.pop() {
+                for right_row in right.rows {
+                    let mut joined = left_row.clone();
+                    joined.extend(right_row);
+                    rows.push(joined);
                 }
-            } else {
-                for right_row in &right.rows {
-                    rows.push(combined_row(left_row, right_row));
-                }
+                left_row.extend(last);
+                rows.push(left_row);
+            } else if outer {
+                left_row.resize(left_row.len() + right.fields.len(), SqlValue::Null);
+                rows.push(left_row);
             }
         }
         Ok(Relation {
@@ -2576,13 +2798,13 @@ impl<'a> QueryExecutor<'a> {
     // Projection, grouping and windows
     // -----------------------------------------------------------------------
 
-    fn build_projection(
+    fn build_projection<'q>(
         &self,
         ctx: &Ctx<'_>,
         source: &Relation,
-        select: &Select,
-    ) -> Result<Vec<ProjectionItem>, EngineError> {
-        let mut items = Vec::new();
+        select: &'q Select,
+    ) -> Result<Vec<ProjectionItem<'q>>, EngineError> {
+        let mut items = Vec::with_capacity(select.projection.len());
         for item in &select.projection {
             match &item.expr {
                 Expr::Star => {
@@ -2616,7 +2838,7 @@ impl<'a> QueryExecutor<'a> {
                     let data_type = self.infer_type(ctx, expr)?;
                     let name = item.alias.clone().unwrap_or_else(|| output_label(expr));
                     items.push(ProjectionItem::Expr {
-                        expr: expr.clone(),
+                        expr,
                         field: Field {
                             name,
                             qualifier: None,
@@ -2634,7 +2856,7 @@ impl<'a> QueryExecutor<'a> {
         ctx: &Ctx<'_>,
         source: &Relation,
         frame: Frame<'_>,
-        projection: &[ProjectionItem],
+        projection: &[ProjectionItem<'_>],
     ) -> Result<Vec<SqlValue>, EngineError> {
         let mut values = Vec::with_capacity(projection.len());
         for item in projection {
@@ -2800,6 +3022,15 @@ impl<'a> QueryExecutor<'a> {
         spec: &WindowSpec,
         partition: &[usize],
     ) -> Result<Vec<usize>, EngineError> {
+        // A stable sort on identical keys preserves the input order. Tally
+        // queries commonly spell this as ORDER BY (SELECT NULL).
+        if spec
+            .order_by
+            .iter()
+            .all(|order| is_constant_order_expr(&order.expr))
+        {
+            return Ok(partition.to_vec());
+        }
         let mut keyed: Vec<(Vec<SqlValue>, usize)> = Vec::with_capacity(partition.len());
         for &index in partition {
             let frame = logical_frame(source, groups, index);
@@ -3273,6 +3504,9 @@ impl<'a> QueryExecutor<'a> {
                 }),
             Expr::Global(name) => self.eval_global(ctx, name),
             Expr::Identifier(name) => self.lookup_column(ctx, None, name),
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                self.lookup_column(ctx, Some(&parts[0]), &parts[1])
+            }
             Expr::CompoundIdentifier(parts) => {
                 if parts.is_empty() {
                     return Err(column_not_found(""));
@@ -3819,26 +4053,12 @@ impl<'a> QueryExecutor<'a> {
         qualifier: Option<&str>,
         name: &str,
     ) -> Result<SqlValue, EngineError> {
-        let wanted = normalize(name);
         for frame in ctx.frames.iter().rev() {
-            let mut matches = frame.relation.fields_named(&wanted);
-            if let Some(qualifier) = qualifier {
-                matches.retain(|index| {
-                    frame.relation.fields[*index]
-                        .qualifier
-                        .as_deref()
-                        .is_some_and(|field_qualifier| qualifier_equals(field_qualifier, qualifier))
-                });
-            }
-            match matches.as_slice() {
-                [] => {}
-                [index] => {
-                    if frame.row == NO_ROW {
-                        return Ok(SqlValue::Null);
-                    }
-                    return Ok(frame.relation.rows[frame.row][*index].clone());
+            if let Some(index) = frame.relation.field_index(qualifier, name)? {
+                if frame.row == NO_ROW {
+                    return Ok(SqlValue::Null);
                 }
-                _ => return Err(ambiguous_column(name)),
+                return Ok(frame.relation.rows[frame.row][index].clone());
             }
         }
         Err(column_not_found(&match qualifier {
@@ -3853,21 +4073,9 @@ impl<'a> QueryExecutor<'a> {
         qualifier: Option<&str>,
         name: &str,
     ) -> Result<SqlType, EngineError> {
-        let wanted = normalize(name);
         for frame in ctx.frames.iter().rev() {
-            let mut matches = frame.relation.fields_named(&wanted);
-            if let Some(qualifier) = qualifier {
-                matches.retain(|index| {
-                    frame.relation.fields[*index]
-                        .qualifier
-                        .as_deref()
-                        .is_some_and(|field_qualifier| qualifier_equals(field_qualifier, qualifier))
-                });
-            }
-            match matches.as_slice() {
-                [] => {}
-                [index] => return Ok(frame.relation.fields[*index].data_type),
-                _ => return Err(ambiguous_column(name)),
+            if let Some(index) = frame.relation.field_index(qualifier, name)? {
+                return Ok(frame.relation.fields[index].data_type);
             }
         }
         Err(column_not_found(name))
@@ -5183,12 +5391,13 @@ impl<'a> QueryExecutor<'a> {
 /// A projected select-list entry: either a column taken straight from the
 /// source relation (`*`) or an expression evaluated per row.
 #[derive(Debug, Clone)]
-enum ProjectionItem {
+enum ProjectionItem<'q> {
     Field { index: usize, field: Field },
-    Expr { expr: Expr, field: Field },
+    // Keep nested queries at stable addresses for the statement's subquery cache.
+    Expr { expr: &'q Expr, field: Field },
 }
 
-impl ProjectionItem {
+impl ProjectionItem<'_> {
     fn field(&self) -> &Field {
         match self {
             Self::Field { field, .. } | Self::Expr { field, .. } => field,
@@ -5315,6 +5524,10 @@ fn has_global_window(expr: &Expr) -> bool {
         Expr::InList { expr, list, .. } => {
             has_global_window(expr) || list.iter().any(has_global_window)
         }
+        Expr::InSubquery { expr, .. } => has_global_window(expr),
+        Expr::GeographyPoint { lat, lon, srid } => {
+            has_global_window(lat) || has_global_window(lon) || has_global_window(srid)
+        }
         Expr::Like { expr, pattern, .. } => has_global_window(expr) || has_global_window(pattern),
         Expr::Case {
             operand,
@@ -5339,7 +5552,18 @@ fn is_constant_order_expr(expr: &Expr) -> bool {
         Expr::Literal(_) => true,
         Expr::Subquery(query) => match &query.body {
             SetExpr::Select(select) => {
-                select.from.is_empty()
+                query.with.is_empty()
+                    && query.order_by.is_empty()
+                    && query.offset.is_none()
+                    && query.fetch.is_none()
+                    && query.for_xml.is_none()
+                    && query.for_json.is_none()
+                    && select.top.is_none()
+                    && select.into.is_none()
+                    && select.from.is_empty()
+                    && select.selection.is_none()
+                    && select.group_by.is_empty()
+                    && select.having.is_none()
                     && select.projection.len() == 1
                     && matches!(select.projection[0].expr, Expr::Literal(_))
             }
@@ -5754,6 +5978,8 @@ fn collect_window_exprs(expr: &Expr, out: &mut Vec<Expr>) {
         Expr::Unary { expr, .. }
         | Expr::IsNull { expr, .. }
         | Expr::Cast { expr, .. }
+        | Expr::Convert { expr, .. }
+        | Expr::TryCast { expr, .. }
         | Expr::Collate { expr, .. }
         | Expr::XmlValue { expr, .. } => collect_window_exprs(expr, out),
         Expr::Binary { left, right, .. } => {
@@ -5938,10 +6164,11 @@ fn pivot_relation(
                 .map(|i| row[*i].clone())
                 .collect::<Vec<_>>(),
         );
-        groups.entry(key.clone()).or_default().push(index);
-        if !order.contains(&key) {
+        let group = groups.entry(key.clone()).or_insert_with(|| {
             order.push(key);
-        }
+            Vec::new()
+        });
+        group.push(index);
     }
 
     let mut fields: Vec<Field> = group_indices
@@ -7273,26 +7500,23 @@ fn combine_sides_all(sides: impl IntoIterator<Item = Side>) -> Side {
 }
 
 fn count_named(relation: &Relation, name: &str) -> usize {
-    let name = normalize(name);
     relation
         .fields
         .iter()
-        .filter(|field| normalize(&field.name) == name)
+        .filter(|field| identifiers_equal(&field.name, name))
         .count()
 }
 
 fn count_qualified(relation: &Relation, qualifier: &str, name: &str) -> usize {
-    let qualifier = normalize(qualifier);
-    let name = normalize(name);
     relation
         .fields
         .iter()
         .filter(|field| {
-            normalize(&field.name) == name
+            identifiers_equal(&field.name, name)
                 && field
                     .qualifier
                     .as_deref()
-                    .is_some_and(|field| normalize(field) == qualifier)
+                    .is_some_and(|field| identifiers_equal(field, qualifier))
         })
         .count()
 }
@@ -7594,6 +7818,17 @@ fn between_with(
 }
 
 fn like_matches(text: &str, pattern: &str, collation: Collation) -> bool {
+    // Literal prefixes need no wildcard state or memo table.
+    if let Some(prefix) = pattern.strip_suffix('%')
+        && !prefix.contains(['%', '_', '['])
+    {
+        let mut chars = text.chars();
+        return prefix.chars().all(|expected| {
+            chars
+                .next()
+                .is_some_and(|actual| collation.chars_equal(actual, expected))
+        });
+    }
     let text: Vec<char> = text.chars().collect();
     let pattern: Vec<char> = pattern.chars().collect();
     let mut memo = HashMap::new();
@@ -8718,6 +8953,36 @@ fn arithmetic_overflow() -> EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tally_limits_the_intermediate_product_but_ordered_windows_need_all_rows() {
+        let database = Database::new("demo");
+        let executor = QueryExecutor::new(&database);
+        let session = Session::new("demo", "sa");
+        let ctx = Ctx::root(&session);
+        for (order, expected) in [
+            ("(SELECT NULL)", 5),
+            ("b.column_id", 10_000),
+            ("(SELECT 1 WHERE b.column_id = 1)", 10_000),
+        ] {
+            let sql = format!(
+                "SELECT TOP (5) ROW_NUMBER() OVER (ORDER BY {order}) AS n
+                 FROM sys.all_columns a CROSS JOIN sys.all_columns b"
+            );
+            let statements = crate::frontend::parse_batch(&sql).unwrap();
+            let crate::ir::Statement::Select(query) = &statements[0] else {
+                panic!("expected SELECT")
+            };
+            let select = query.select().unwrap();
+            let limit = executor
+                .cross_join_top_limit(&ctx, select, &query.order_by)
+                .unwrap();
+            let (source, _) = executor
+                .execute_from_with_predicate(&ctx, &select.from, None, limit)
+                .unwrap();
+            assert_eq!(source.rows.len(), expected);
+        }
+    }
 
     #[test]
     fn collation_compares_case_insensitively() {

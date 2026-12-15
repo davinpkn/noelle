@@ -28,6 +28,7 @@ pub(crate) fn build_table(create: &ir::CreateTable, line: u32) -> Result<Table, 
         let nullable = definition.nullable.unwrap_or(true);
         let mut column = TableColumn {
             name: definition.name.clone(),
+            declared_numeric: definition.declared_numeric,
             data_type: definition.data_type,
             nullable,
             identity: definition.identity,
@@ -489,6 +490,7 @@ fn add_columns(
         }
         table.columns.push(TableColumn {
             name: column.name.clone(),
+            declared_numeric: column.declared_numeric,
             data_type: column.data_type,
             nullable,
             identity: column.identity,

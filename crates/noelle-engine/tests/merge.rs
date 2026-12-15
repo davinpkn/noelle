@@ -249,6 +249,29 @@ fn merge_output_wildcards_and_into_table_variable() {
 }
 
 #[test]
+fn merge_reversed_equality_keeps_all_targets_and_skips_null_keys() {
+    let (engine, mut session) = setup();
+    let result = engine.execute(
+        &mut session,
+        "
+        CREATE TABLE matches (id int, qty int);
+        INSERT INTO matches VALUES (1,0),(1,0),(NULL,0);
+        MERGE INTO matches AS t USING dbo.items AS s ON s.id = t.id
+        WHEN MATCHED THEN UPDATE SET qty = s.qty;
+        SELECT qty FROM matches ORDER BY qty;",
+    );
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(
+        result.result_sets[0].rows,
+        [
+            vec![SqlValue::Int(0)],
+            vec![SqlValue::Int(10)],
+            vec![SqlValue::Int(10)]
+        ]
+    );
+}
+
+#[test]
 fn merge_duplicate_target_match_raises_8672_and_is_atomic() {
     let (engine, mut session) = setup();
     let outcome = engine.execute(

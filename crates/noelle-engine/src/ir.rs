@@ -811,6 +811,7 @@ impl Function {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDefinition {
     pub name: String,
+    pub declared_numeric: bool,
     pub data_type: SqlType,
     /// `None` when SQL Server would apply its default (nullable).
     pub nullable: Option<bool>,

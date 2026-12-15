@@ -155,6 +155,39 @@ fn session_close_drops_temp() {
 }
 
 #[test]
+fn scoped_point_updates_follow_row_moves_and_check_other_keys() {
+    let engine = engine();
+    let mut session = Session::new("demo", "sa");
+    let result = engine.execute(
+        &mut session,
+        "
+        CREATE TABLE #work (id bigint PRIMARY KEY, v int);
+        INSERT INTO #work VALUES (10,1),(20,2),(30,3);
+        DECLARE @id bigint = 20;
+        UPDATE #work SET v=v+1 WHERE id=@id;
+        DELETE FROM #work WHERE id=10;
+        UPDATE #work SET v=v+1 WHERE id=@id;
+        UPDATE #work SET id=40 WHERE id=@id;
+        INSERT INTO #work VALUES (20,5);
+        UPDATE #work SET v=v+1 WHERE id=@id;
+        SELECT v FROM #work ORDER BY id;",
+    );
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(
+        result.result_sets[0].rows,
+        [6, 3, 4].map(|n| vec![SqlValue::Int(n)])
+    );
+    let duplicate = engine.execute(
+        &mut session,
+        "
+        CREATE TABLE #other (id int PRIMARY KEY, v int UNIQUE);
+        INSERT INTO #other VALUES (1, 10), (2, 20);
+        UPDATE #other SET v = 10 WHERE id = 2;",
+    );
+    assert_eq!(duplicate.error.unwrap().number, 2627);
+}
+
+#[test]
 fn temp_tables_support_dml_and_drop() {
     let engine = engine();
     let mut session = Session::new("demo", "sa");

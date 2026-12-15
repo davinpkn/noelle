@@ -5,7 +5,7 @@
 //! indexes. Rows are stored inline; there is no storage engine behind them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use noelle_types::{Column, SqlType, SqlValue};
 
@@ -15,6 +15,8 @@ use crate::ir::{Expr, Identity};
 #[derive(Debug, Clone)]
 pub struct TableColumn {
     pub name: String,
+    /// NUMERIC shares DECIMAL's representation but retains its catalog name.
+    pub declared_numeric: bool,
     pub data_type: SqlType,
     pub nullable: bool,
     pub identity: Option<Identity>,
@@ -30,6 +32,7 @@ impl TableColumn {
     pub fn new(name: impl Into<String>, data_type: SqlType, nullable: bool) -> Self {
         Self {
             name: name.into(),
+            declared_numeric: false,
             data_type,
             nullable,
             identity: None,
@@ -147,7 +150,8 @@ pub struct Index {
     pub filter: Option<Expr>,
 }
 
-type UniqueCache = Arc<Mutex<HashMap<String, (usize, HashSet<Vec<String>>)>>>;
+type KeyPositions = HashMap<Vec<String>, usize>;
+type UniqueCache = Mutex<HashMap<String, (usize, KeyPositions)>>;
 
 /// A table and its rows.
 #[derive(Debug)]
@@ -173,19 +177,27 @@ pub struct Table {
     identity_used: bool,
     /// Key tuples of the primary and unique constraints, built from `rows`
     /// on first use, together with the row count they describe. Appends
-    /// extend the cached sets; any other row mutation clears them. Clones
-    /// share the cache, and the recorded row count makes a stale clone's
-    /// entry miss instead of answering for rows it does not have.
+    /// extend the cache. A replacement gets its own index: snapshots can
+    /// have the same cardinality and different keys.
     unique_cache: UniqueCache,
+    /// (column, rows examined, position of maximum). Unlike an `Arc<Table>`,
+    /// a row replacement must start with an independent empty cache.
+    primary_max: Mutex<Option<(usize, usize, usize)>>,
 }
 
 impl Clone for Table {
     fn clone(&self) -> Self {
+        self.with_rows(self.rows.clone())
+    }
+}
+
+impl Table {
+    pub(crate) fn with_rows(&self, rows: Vec<Vec<SqlValue>>) -> Self {
         Self {
             schema: self.schema.clone(),
             name: self.name.clone(),
             columns: self.columns.clone(),
-            rows: self.rows.clone(),
+            rows,
             primary_key: self.primary_key.clone(),
             uniques: self.uniques.clone(),
             foreign_keys: self.foreign_keys.clone(),
@@ -194,7 +206,8 @@ impl Clone for Table {
             disabled_constraints: self.disabled_constraints.clone(),
             identity_next: self.identity_next.clone(),
             identity_used: self.identity_used,
-            unique_cache: Arc::clone(&self.unique_cache),
+            unique_cache: Mutex::default(),
+            primary_max: Mutex::default(),
         }
     }
 }
@@ -219,7 +232,8 @@ impl Table {
             disabled_constraints: BTreeSet::new(),
             identity_next: BTreeMap::new(),
             identity_used: false,
-            unique_cache: Arc::new(Mutex::new(HashMap::new())),
+            unique_cache: Mutex::default(),
+            primary_max: Mutex::default(),
         }
     }
 
@@ -335,6 +349,22 @@ impl Table {
         self.columns
             .iter()
             .position(|column| column.identity.is_some())
+    }
+
+    /// INSERT allocates identities during validation, before publishing rows.
+    /// Restore the counter on statement failure, including lock waits.
+    pub(crate) fn stage_insert<T, E>(
+        &mut self,
+        apply: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let next = self.identity_next.clone();
+        let used = self.identity_used;
+        let result = apply(self);
+        if result.is_err() {
+            self.identity_next = next;
+            self.identity_used = used;
+        }
+        result
     }
 
     /// Resets `IDENTITY` to its seed, which is what `TRUNCATE` and
@@ -478,9 +508,40 @@ impl Table {
         self.invalidate_unique_keys();
     }
 
+    pub(crate) fn maximum_key_row(
+        &self,
+        column: usize,
+        greater: impl Fn(&SqlValue, &SqlValue) -> bool,
+    ) -> Option<&Vec<SqlValue>> {
+        let mut cache = self
+            .primary_max
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (start, mut best) = match *cache {
+            Some((index, count, best)) if index == column && count <= self.rows.len() => {
+                (count, best)
+            }
+            _ => {
+                self.rows.first()?.get(column)?;
+                (1, 0)
+            }
+        };
+        for i in start..self.rows.len() {
+            if greater(self.rows[i].get(column)?, self.rows[best].get(column)?) {
+                best = i;
+            }
+        }
+        *cache = Some((column, self.rows.len(), best));
+        self.rows.get(best)
+    }
+
     /// Clears the cached key sets after any row mutation other than an
     /// append. An insert that appends calls [`Self::remember_inserted_keys`].
     pub fn invalidate_unique_keys(&self) {
+        *self
+            .primary_max
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         self.unique_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -502,10 +563,11 @@ impl Table {
             .get(&cache_key)
             .is_some_and(|(count, _)| *count == self.rows.len());
         if !current {
-            let rebuilt: HashSet<Vec<String>> = self
+            let rebuilt: KeyPositions = self
                 .rows
                 .iter()
-                .map(|row| key_tuple(row, &indices))
+                .enumerate()
+                .map(|(i, row)| (key_tuple(row, &indices), i))
                 .collect();
             let entry = cache.entry(cache_key.clone()).or_default();
             *entry = (self.rows.len(), rebuilt);
@@ -514,7 +576,7 @@ impl Table {
         let mut fresh = HashSet::with_capacity(rows.len());
         for (position, row) in rows.iter().enumerate() {
             let key = key_tuple(row, &indices);
-            if seen.contains(&key) || !fresh.insert(key) {
+            if seen.contains_key(&key) || !fresh.insert(key) {
                 return Some(position);
             }
         }
@@ -528,51 +590,66 @@ impl Table {
         if rows.is_empty() {
             return;
         }
-        let mut constraints: Vec<&[String]> = Vec::new();
-        if let Some(primary) = &self.primary_key {
-            constraints.push(primary.columns.as_slice());
-        }
-        constraints.extend(self.uniques.iter().map(|unique| unique.columns.as_slice()));
-        constraints.extend(
-            self.indexes
-                .iter()
-                .filter(|index| index.unique)
-                .map(|index| index.columns.as_slice()),
-        );
         let mut cache = self
             .unique_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if cache.is_empty() {
+            return;
+        }
         let before = self.rows.len() - rows.len();
-        let mut stale = Vec::new();
-        for columns in constraints {
-            let Some(indices) = self.key_indices(columns) else {
+        let keys = self
+            .primary_key
+            .iter()
+            .chain(&self.uniques)
+            .map(|key| key.columns.as_slice())
+            .chain(
+                self.indexes
+                    .iter()
+                    .filter(|index| index.unique)
+                    .map(|index| index.columns.as_slice()),
+            );
+        for columns in keys {
+            let key = key_cache_key(columns);
+            let Some((count, seen)) = cache.get_mut(&key) else {
                 continue;
             };
-            let key = key_cache_key(columns);
-            let tuples: Vec<Vec<String>> =
-                rows.iter().map(|row| key_tuple(row, &indices)).collect();
-            match cache.get_mut(&key) {
-                Some((count, seen)) if *count == before => {
-                    for tuple in tuples {
-                        seen.insert(tuple);
-                    }
-                    *count = self.rows.len();
-                }
-                // The live catalog already recorded this append; the
-                // committed copy catches up to the same count.
-                Some((count, seen)) if *count == self.rows.len() => {
-                    if !tuples.iter().all(|tuple| seen.contains(tuple)) {
-                        stale.push(key);
-                    }
-                }
-                Some(_) => stale.push(key),
-                None => {}
+            if *count != before {
+                cache.remove(&key);
+                continue;
             }
+            let Some(indices) = self.key_indices(columns) else {
+                cache.remove(&key);
+                continue;
+            };
+            for (i, row) in rows.iter().enumerate() {
+                seen.insert(key_tuple(row, &indices), before + i);
+            }
+            *count = self.rows.len();
         }
-        for key in stale {
-            cache.remove(&key);
+    }
+
+    /// A position is only a candidate: scoped UPDATE rechecks its predicate.
+    pub(crate) fn primary_position(&self, value: &SqlValue) -> Option<usize> {
+        let columns = &self.primary_key.as_ref()?.columns;
+        let indices = self.key_indices(columns)?;
+        let mut cache = self
+            .unique_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (count, positions) = cache.entry(key_cache_key(columns)).or_default();
+        if *count != self.rows.len() {
+            *positions = self
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| (key_tuple(row, &indices), i))
+                .collect();
+            *count = self.rows.len();
         }
+        positions
+            .get(&[crate::relational::value_key(value)][..])
+            .copied()
     }
 
     fn key_indices(&self, columns: &[String]) -> Option<Vec<usize>> {
