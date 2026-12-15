@@ -386,6 +386,7 @@ pub fn format_with_style(value: &SqlValue, style: i32) -> Option<String> {
         14 | 114 => timestamp.format("%H:%M:%S%.3f").to_string(),
         // Date only.
         23 => timestamp.format("%Y-%m-%d").to_string(),
+        12 => timestamp.format("%y%m%d").to_string(),
         112 => timestamp.format("%Y%m%d").to_string(),
         103 => timestamp.format("%d/%m/%Y").to_string(),
         101 => timestamp.format("%m/%d/%Y").to_string(),

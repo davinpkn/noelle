@@ -14,7 +14,7 @@ the first suites), **no** (out of scope).
 | Feature | Status |
 | --- | --- |
 | TDS 7.4 prelogin, login, SQL batch, `sp_executesql` RPC | now |
-| TLS 1.2 with PRELOGIN-wrapped handshake, self-signed certificate | now |
+| TLS 1.2 with PRELOGIN-wrapped handshake, self-signed certificate | now | `ENCRYPT_OFF` protects LOGIN7 only; `ENCRYPT_NOT_SUP` uses plaintext |
 | `ENVCHANGE` database / packet size / collation | now |
 | Any credentials accepted; integrated auth refused with 18456 | now |
 | Attention acknowledgement | now |
@@ -32,7 +32,7 @@ the first suites), **no** (out of scope).
 | `sys.tables`, `sys.columns`, `sys.index_columns`, `sys.all_objects`, `sys.all_columns`, `sys.types`, `sys.views`, `sys.schemas`, `sys.indexes`, `sys.identity_columns`, `sys.default_constraints`, `sys.foreign_keys`, `sys.foreign_key_columns`, `sys.sequences`, `sys.extended_properties`, `sys.dm_exec_requests`, `sys.dm_exec_sessions`, `sys.dm_exec_procedure_stats`, `sys.dm_exec_sql_text`, `sys.databases`, `sys.database_files`, `INFORMATION_SCHEMA.TABLES`, `INFORMATION_SCHEMA.COLUMNS` | now | generated from the catalog; limited column sets. `OBJECT_ID`/`OBJECT_NAME` use the same synthetic ids; the DMVs report live sessions, active `WAITFOR`s, lock waits, the running batch through `sql_handle` and completed procedure executions. `sys.all_columns` is a synthetic 100-row tally source so `sys.all_columns a CROSS JOIN sys.all_columns b` stays at the 10,000 rows a `TOP (10000)` generator asks for |
 | `SET <option> ON/OFF`, `SET @var = expr`, `SET IDENTITY_INSERT <table> ON/OFF`, `SET CONTEXT_INFO`, `SET TRANSACTION ISOLATION LEVEL`, `SET LOCK_TIMEOUT` | now | `READ UNCOMMITTED` skips lock waits, `REPEATABLE READ`/`SERIALIZABLE` hold shared locks to the end of the transaction, `SNAPSHOT` (when `ALLOW_SNAPSHOT_ISOLATION` is `ON`; else Msg 3952) and `READ COMMITTED` with `READ_COMMITTED_SNAPSHOT ON` read consistent versioned snapshots without blocking on writers, and `SNAPSHOT` update/delete conflicts raise Msg 3960; a lock wait longer than `LOCK_TIMEOUT` is Msg 1222. `CONTEXT_INFO()` round-trips the value |
 | `DECLARE @var <type> [= expr]` | now | comma-separated variables are parsed |
-| `PRINT`, `RAISERROR` (severity ≤ 10 → `INFO`, else 50000) | now | argument substitution not implemented |
+| `PRINT`, `RAISERROR` (severity ≤ 10 → `INFO`, else 50000) | now | consecutive top-level raises at severities 11–19 emit separate error tokens; argument substitution not implemented |
 | `USE <db>` | now | validates against the catalog |
 | `BEGIN/COMMIT/ROLLBACK/SAVE TRAN`, `@@TRANCOUNT`, `XACT_STATE()` | now | nested counter; lock-based READ COMMITTED (ADR 0003): writes hold exclusive row locks until the transaction ends, readers wait for uncommitted rows, crossed waits report 1205 to one victim. A rollback, or a rollback to a savepoint, restores only what the transaction changed. `XACT_STATE()` returns `1` (committable), `0` (none), or `-1` (doomed, e.g. trigger or `SET XACT_ABORT ON` error inside `TRY`); `COMMIT` on a doomed transaction reports Msg 3930 |
 | `IF`/`WHILE`/`BEGIN…END`/`BREAK`/`CONTINUE`/`RETURN` | now | executed inside a batch and a procedure |
@@ -47,7 +47,7 @@ the first suites), **no** (out of scope).
 | `EXEC <proc> @a = value`, `EXEC @rc = <proc>`, `EXEC sp_getapplock`/`sp_releaseapplock` | now | named/positional arguments, defaults, `OUTPUT` parameters and return status; application locks are real locks with `Transaction` or `Session` owners, `@LockTimeout`, and SQL Server's return codes (0, 1, -1, -3, -999). Releasing a lock that is not held is Msg 1223 |
 | `TRY/CATCH`, `RAISERROR`, `THROW [n, message, state]` and bare `THROW` rethrow | now | an explicit `THROW` is severity 16; a bare `THROW` re-raises the `CATCH` block's error |
 | Cursors (`DECLARE`/`OPEN`/`FETCH`/`CLOSE`/`DEALLOCATE`, `@@FETCH_STATUS`) | now | `LOCAL`, `FORWARD_ONLY`, `STATIC`/`FAST_FORWARD`; `FETCH NEXT` only; a trailing `FOR UPDATE [OF …]`/`FOR READ ONLY` clause is accepted and ignored |
-| Nested `sp_executesql`, `EXEC(@sql)` | now | parameter binding through `sp_executesql`'s declaration list |
+| Nested `sp_executesql`, `EXEC(@sql)` | now | named and positional bindings; `OUT`/`OUTPUT` copies back to caller variables when marked on both declaration and call |
 | Temp tables (`#t`), including `SELECT … INTO` | now | session-scoped; temp-table writes are outside `ROLLBACK` |
 | `ENABLE`/`DISABLE TRIGGER`, `INSTEAD OF` triggers (tables and views), `UPDATE(<column>)` inside an `UPDATE` trigger, `DBCC CHECKIDENT … RESEED` | now | a disabled trigger stays in the catalog but does not fire; an enabled `INSTEAD OF` trigger replaces the base DML mutation and exposes attempted rows in `inserted`/`deleted` |
 | Table variables (`DECLARE @t TABLE (…)`) | now | batch-scoped: dropped at `GO` and session end; a repeated declaration reports 2714 and a reference out of scope 1087 |
@@ -86,7 +86,7 @@ object name and line, so a caller can see exactly which routines were skipped.
 | Area | Status |
 | --- | --- |
 | Literals (int, decimal, float, string, `N''`, binary, `NULL`) | now |
-| `CAST` / `CONVERT` (style argument parsed) | now, default styles only |
+| `CAST` / `CONVERT` | now, including date styles 12 (`yymmdd`) and 112 (`yyyymmdd`) |
 | `ISNULL`, `COALESCE`, `LEN`, `LTRIM`, `RTRIM`, `TRIM`, `UPPER`, `LOWER`, `ABS` | now | `ISNULL` keeps its first argument's type; `COALESCE` applies SQL Server type precedence; `TRIM`/`LTRIM`/`RTRIM` accept the plain one-argument form |
 | `SQRT`, `SQUARE`, `ROUND`, `EOMONTH` | now | numeric results are `float`; `ROUND` follows SQL Server's across-family precision loss |
 | `FLOOR`, `CEILING`, `SIGN`, `POWER`, `RADIANS`, `DEGREES` | now | keep the argument's type, as SQL Server does |
@@ -121,6 +121,7 @@ object name and line, so a caller can see exactly which routines were skipped.
 | `char`, `varchar`, `nchar`, `nvarchar` (incl. `max`) | now |
 | `binary`, `varbinary` (incl. `max`) | now |
 | `date`, `time`, `datetime`, `datetime2`, `smalldatetime` | now |
+| `datetimeoffset` RPC input | bound as `datetime2` with local wall time; offset metadata is not retained |
 | `uniqueidentifier`, `xml` | now — `xml` values support `nodes()`/`value()` navigation |
 | `geography` | now — `Point(lat, lon, 4326)` only, `STDistance` on the 6371008.8 m sphere |
 | `geometry` | target — planar, not modelled |
@@ -160,7 +161,7 @@ stays outside the repository.
 - `datetime` has 1/300-second resolution. Conversions round to the nearest
   tick (so `23:59:59.999` becomes the next midnight) and the display rounds
   the fraction to milliseconds.
-- `CONVERT` style output is the default style until the formatter lands.
+- Unknown `CONVERT` styles fall back to the default rendering.
 
 ## Character rules
 

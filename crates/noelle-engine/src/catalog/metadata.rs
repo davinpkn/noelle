@@ -1149,7 +1149,14 @@ fn information_schema_columns(database: &Database) -> Table {
                     SqlValue::String(default.display_name())
                 }),
                 SqlValue::String(if column.nullable { "YES" } else { "NO" }.to_owned()),
-                SqlValue::String(column.data_type.base_name().to_owned()),
+                SqlValue::String(
+                    if column.declared_numeric {
+                        "numeric"
+                    } else {
+                        column.data_type.base_name()
+                    }
+                    .to_owned(),
+                ),
                 shape.character_maximum_length,
                 shape.character_octet_length,
                 shape

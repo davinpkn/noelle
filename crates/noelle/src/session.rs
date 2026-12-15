@@ -55,7 +55,7 @@ pub(crate) async fn handle(stream: TcpStream, shared: Arc<Shared>) -> anyhow::Re
     let mut messages = MessageStream::new(stream);
     let request = read_prelogin(&mut messages, peer).await?;
 
-    if request.encryption.encrypts_session() {
+    if request.encryption != prelogin::Encryption::NotSupported {
         let framed = PreloginFramed::new(messages.into_inner());
         let acceptor = server::acceptor(&shared.tls);
         let mut tls = acceptor
@@ -64,7 +64,15 @@ pub(crate) async fn handle(stream: TcpStream, shared: Arc<Shared>) -> anyhow::Re
             .context("TLS handshake failed")?;
         // Handshake finished: TDS packets now travel as ordinary TLS records.
         tls.get_mut().0.set_passthrough();
-        run_session(MessageStream::new(tls), shared, peer).await
+        let mut encrypted = MessageStream::new(tls);
+        if request.encryption == prelogin::Encryption::Off {
+            // TDS 7.x ENCRYPT_OFF protects LOGIN7 only. The driver switches
+            // back to plain TDS before reading LOGINACK, without close_notify.
+            let login = read_login(&mut encrypted).await?;
+            let (framed, _) = encrypted.into_inner().into_inner();
+            return serve_login(MessageStream::new(framed.into_inner()), shared, peer, login).await;
+        }
+        run_session(encrypted, shared, peer).await
     } else {
         debug!(?peer, "session is unencrypted (client asked for no TLS)");
         run_session(MessageStream::new(messages.into_inner()), shared, peer).await
@@ -112,6 +120,13 @@ async fn run_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let login = read_login(&mut messages).await?;
+    serve_login(messages, shared, peer, login).await
+}
+
+async fn read_login<S: AsyncRead + Unpin>(
+    messages: &mut MessageStream<S>,
+) -> anyhow::Result<Login7> {
     let login_message = messages
         .read_typed_message()
         .await?
@@ -119,7 +134,15 @@ where
     if login_message.packet_type != PacketType::Login7 {
         bail!("expected LOGIN7, got {:?}", login_message.packet_type);
     }
-    let login = Login7::parse(&login_message.payload).context("malformed LOGIN7 payload")?;
+    Login7::parse(&login_message.payload).context("malformed LOGIN7 payload")
+}
+
+async fn serve_login<S: AsyncRead + AsyncWrite + Unpin>(
+    mut messages: MessageStream<S>,
+    shared: Arc<Shared>,
+    peer: Option<std::net::SocketAddr>,
+    login: Login7,
+) -> anyhow::Result<()> {
     info!(
         ?peer,
         user = %login.user_name,
@@ -417,9 +440,23 @@ where
         };
 
         if is_executesql {
-            let statement = request
-                .parameter("statement")
-                .map(|parameter| parameter.value.to_display_string());
+            // When SQL and declarations are positional, a following named
+            // parameter such as @statement is user data.
+            let positional = request
+                .parameters
+                .first()
+                .is_some_and(|p| p.name.is_empty());
+            let sql_name = if request.parameter("statement").is_some() {
+                "statement"
+            } else {
+                "stmt"
+            };
+            let statement = if positional {
+                request.parameters.first()
+            } else {
+                request.parameter(sql_name)
+            }
+            .map(|parameter| parameter.value.to_display_string());
             let Some(statement) = statement else {
                 return self
                     .send_engine_error(&EngineError::new(
@@ -432,41 +469,28 @@ where
                     .await;
             };
 
-            // Clear the previous call's parameter bindings, then bind this
-            // call's. Values carry the type the client declared, which is the
-            // same contract sp_executesql enforces.
-            let mut parameter_names = Vec::new();
-            for parameter in &request.parameters {
+            // Bind once, replacing any previous value under the same name.
+            let mut bound = String::new();
+            let logging = tracing::enabled!(tracing::Level::DEBUG);
+            for parameter in request.parameters {
                 let name = parameter.name.trim_start_matches('@').to_lowercase();
-                if name != "statement" && name != "params" {
-                    parameter_names.push(name);
-                }
-            }
-            for name in &parameter_names {
-                self.session.variables.remove(name);
-            }
-            for parameter in &request.parameters {
-                let name = parameter.name.trim_start_matches('@').to_lowercase();
-                if name == "statement" || name == "params" {
+                if name.is_empty() || (!positional && (name == sql_name || name == "params")) {
                     continue;
                 }
-                self.session.variables.insert(name, parameter.value.clone());
+                if logging && bound.len() <= 4000 {
+                    if !bound.is_empty() {
+                        bound.push_str(", ");
+                    }
+                    bound.push_str(&parameter.name);
+                    bound.push('=');
+                    bound.push_str(&parameter.value.to_display_string());
+                }
+                self.session.variables.insert(name, parameter.value);
             }
 
-            let bound: Vec<String> = request
-                .parameters
-                .iter()
-                .filter(|parameter| {
-                    let name = parameter.name.trim_start_matches('@');
-                    !name.eq_ignore_ascii_case("statement") && !name.eq_ignore_ascii_case("params")
-                })
-                .map(|parameter| {
-                    format!("{}={}", parameter.name, parameter.value.to_display_string())
-                })
-                .collect();
             debug!(
                 sql = %truncate(&statement, 4000),
-                params = %truncate(&bound.join(", "), 1000),
+                params = %truncate(&bound, 1000),
                 "sp_executesql"
             );
             return self.execute_text(&statement, true).await;
@@ -587,6 +611,12 @@ pub fn execute_named_rpc(
         .collect::<Vec<_>>();
 
     let called = engine.call_procedure(session, name, &arguments);
+    let mut named = std::collections::HashMap::new();
+    for parameter in called.parameters.iter().filter(|p| p.output) {
+        named
+            .entry(parameter.name.to_ascii_lowercase())
+            .or_insert(parameter);
+    }
     let mut outputs = Vec::new();
     for (index, parameter) in parameters.iter().enumerate() {
         if !parameter.is_output() {
@@ -596,10 +626,7 @@ pub fn execute_named_rpc(
         let value = if wanted.is_empty() {
             called.parameters.get(index)
         } else {
-            called
-                .parameters
-                .iter()
-                .find(|called| called.output && called.name.eq_ignore_ascii_case(wanted))
+            named.get(&wanted.to_ascii_lowercase()).copied()
         };
         let Some(value) = value else {
             continue;
@@ -649,6 +676,9 @@ pub fn encode_reply(outcome: &BatchOutcome, is_rpc: bool) -> Vec<u8> {
     }
 
     if let Some(error) = &outcome.error {
+        for prior in &outcome.preceding_errors {
+            tokens.error(&error_message(prior));
+        }
         tokens.error(&error_message(error));
         tokens.done_result(DoneStatus::ERROR, 0);
     } else if result_count == 0 {

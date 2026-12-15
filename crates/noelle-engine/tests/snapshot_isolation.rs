@@ -22,6 +22,36 @@ fn setup() -> Arc<Engine> {
 }
 
 #[test]
+fn mixed_changes_replay_in_order_on_commit_and_rollback() {
+    let engine = setup();
+    let mut session = Session::new("demo", "sa");
+    let changes = "UPDATE accounts SET balance = balance + 1;
+        DELETE FROM accounts WHERE id = 1;
+        INSERT INTO accounts VALUES (1, 400), (3, 300);
+        UPDATE accounts SET balance = balance + 2 WHERE id = 1;";
+    for (end, balances) in [
+        ("ROLLBACK", vec![100, 200]),
+        ("COMMIT", vec![402, 201, 300]),
+    ] {
+        let result = engine.execute(&mut session, &format!("BEGIN TRAN; {changes} {end};"));
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let result = engine.execute(
+            &mut session,
+            "ALTER DATABASE demo SET READ_COMMITTED_SNAPSHOT ON;
+             SELECT balance FROM accounts ORDER BY id;",
+        );
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(
+            result.result_sets[0].rows,
+            balances
+                .into_iter()
+                .map(|n| vec![SqlValue::Int(n)])
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
 fn rcsi_reader_sees_committed_version_without_blocking_on_uncommitted_writer() {
     let engine = setup();
     let mut admin = Session::new("demo", "sa");

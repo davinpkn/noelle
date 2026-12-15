@@ -183,49 +183,25 @@ impl Touched {
 
 /// Reverts the row changes recorded for one table, newest first.
 fn restore_rows(table: &mut Table, rows: &[RowUndo]) {
-    let Some(primary_key) = table.primary_key.clone() else {
-        return;
-    };
-    let Some(indices) = primary_key
-        .columns
-        .iter()
-        .map(|column| table.column_index(column))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return;
-    };
-    let mut changed = false;
-    for undo in rows.iter().rev() {
-        let position = table.rows.iter().position(|row| {
-            indices
-                .iter()
-                .zip(&undo.key)
-                .all(|(index, value)| crate::executor::values_equal(&row[*index], value))
-        });
-        changed |= match (&undo.before, position) {
-            (Some(before), Some(position)) => {
-                table.rows[position] = before.clone();
-                true
-            }
-            (Some(before), None) => {
-                table.rows.push(before.clone());
-                true
-            }
-            (None, Some(position)) => {
-                table.rows.remove(position);
-                true
-            }
-            (None, None) => false,
-        };
-    }
-    if changed {
-        table.invalidate_unique_keys();
-    }
+    replay_rows(table, rows.iter().rev(), false);
 }
 
 /// Applies the row changes recorded for one table forward, oldest first.
 pub(crate) fn apply_rows(table: &mut Table, rows: &[RowUndo]) {
-    let Some(primary_key) = table.primary_key.clone() else {
+    replay_rows(table, rows.iter(), true);
+}
+
+/// Keep slots stable through a batch. A delete followed by an insert must
+/// append at the end, whereas an update must retain the original slot.
+fn replay_rows<'a>(
+    table: &mut Table,
+    rows: impl ExactSizeIterator<Item = &'a RowUndo>,
+    forward: bool,
+) {
+    use crate::executor::target_key;
+    use std::collections::{HashMap, VecDeque};
+
+    let Some(primary_key) = &table.primary_key else {
         return;
     };
     let Some(indices) = primary_key
@@ -236,44 +212,75 @@ pub(crate) fn apply_rows(table: &mut Table, rows: &[RowUndo]) {
     else {
         return;
     };
+    let row_key = |row: &[noelle_types::SqlValue]| target_key(indices.iter().map(|i| &row[*i]));
+    // Build lazily: append-only loads need no index, and a single lookup
+    // is cheaper as a scan. Queues preserve first-match order for SQL-equal keys.
+    let mut positions = None;
+    let mut deleted = Vec::new();
     let mut changed = false;
-    for undo in rows {
-        // An insert only ever appends: live already has the row and the
-        // committed copy is one step behind, so there is nothing to look up.
-        // Extending the shared key cache, instead of clearing it, keeps it
-        // usable for the next insert.
-        if undo.before.is_none()
-            && let Some(after) = &undo.after
-        {
-            table.rows.push(after.clone());
-            table.remember_inserted_keys(std::slice::from_ref(after));
-            continue;
-        }
-        let position = table.rows.iter().position(|row| {
-            indices
-                .iter()
-                .zip(&undo.key)
-                .all(|(index, value)| crate::executor::values_equal(&row[*index], value))
-        });
-        changed |= match (&undo.after, position) {
-            (Some(after), Some(position)) => {
-                if table.rows[position] != *after {
-                    table.rows[position] = after.clone();
-                    true
-                } else {
-                    false
+    let mut rows = rows.peekable();
+    while let Some(undo) = rows.next() {
+        let image = if forward { &undo.after } else { &undo.before };
+        let append = forward && undo.before.is_none() && image.is_some();
+        if !append && positions.is_none() && rows.peek().is_some() {
+            let mut map = HashMap::with_capacity(table.rows.len());
+            for (i, row) in table.rows.iter().enumerate() {
+                if let Some(key) = row_key(row) {
+                    map.entry(key).or_insert_with(VecDeque::new).push_back(i);
                 }
             }
-            (Some(after), None) => {
-                table.rows.push(after.clone());
-                true
-            }
-            (None, Some(position)) => {
-                table.rows.remove(position);
-                true
-            }
-            (None, None) => false,
+            positions = Some(map);
+        }
+        let position = if append {
+            None
+        } else if let Some(map) = &mut positions {
+            target_key(undo.key.iter()).and_then(|key| {
+                let slots = map.get_mut(&key)?;
+                if image.is_none() {
+                    slots.pop_front()
+                } else {
+                    slots.front().copied()
+                }
+            })
+        } else {
+            table.rows.iter().position(|row| {
+                indices
+                    .iter()
+                    .zip(&undo.key)
+                    .all(|(index, value)| crate::executor::values_equal(&row[*index], value))
+            })
         };
+        match (image, position) {
+            (Some(row), Some(i)) => {
+                if table.rows[i] != *row {
+                    table.rows[i].clone_from(row);
+                    changed = true;
+                }
+            }
+            (Some(row), None) => {
+                if let Some(map) = &mut positions
+                    && let Some(key) = row_key(row)
+                {
+                    map.entry(key).or_default().push_back(table.rows.len());
+                }
+                table.rows.push(row.clone());
+                if append && !changed {
+                    table.remember_inserted_keys(std::slice::from_ref(row));
+                } else {
+                    changed = true;
+                }
+            }
+            (None, Some(i)) => {
+                deleted.resize(table.rows.len(), false);
+                deleted[i] = true;
+                changed = true;
+            }
+            (None, None) => {}
+        }
+    }
+    if !deleted.is_empty() {
+        let mut removed = deleted.into_iter();
+        table.rows.retain(|_| !removed.next().unwrap_or(false));
     }
     if changed {
         table.invalidate_unique_keys();
@@ -623,22 +630,27 @@ impl Database {
         self.sequences.values().map(Arc::as_ref)
     }
 
+    pub(crate) fn matching_triggers(
+        &self,
+        table: &str,
+        event: TriggerEvent,
+        timing: crate::ir::TriggerTiming,
+    ) -> impl Iterator<Item = &Arc<Trigger>> {
+        let key = self.object_key(table);
+        self.triggers.values().filter(move |trigger| {
+            key.as_deref() == Some(trigger.table.as_str())
+                && trigger.timing == timing
+                && !trigger.disabled
+                && trigger.listens_to(event)
+        })
+    }
+
     /// `AFTER` triggers attached to `table` that listen for `event`, ordered by
     /// name so firing is deterministic.
     #[must_use]
     pub fn triggers_for(&self, table: &str, event: TriggerEvent) -> Vec<&Trigger> {
-        let Some(key) = self.object_key(table) else {
-            return Vec::new();
-        };
-        self.triggers
-            .values()
+        self.matching_triggers(table, event, crate::ir::TriggerTiming::After)
             .map(Arc::as_ref)
-            .filter(|trigger| {
-                trigger.table == key
-                    && trigger.timing == crate::ir::TriggerTiming::After
-                    && !trigger.disabled
-                    && trigger.listens_to(event)
-            })
             .collect()
     }
 
@@ -646,18 +658,8 @@ impl Database {
     /// for `event`, ordered by name so firing is deterministic.
     #[must_use]
     pub fn instead_of_triggers_for(&self, target: &str, event: TriggerEvent) -> Vec<&Trigger> {
-        let Some(key) = self.object_key(target) else {
-            return Vec::new();
-        };
-        self.triggers
-            .values()
+        self.matching_triggers(target, event, crate::ir::TriggerTiming::InsteadOf)
             .map(Arc::as_ref)
-            .filter(|trigger| {
-                trigger.table == key
-                    && trigger.timing == crate::ir::TriggerTiming::InsteadOf
-                    && !trigger.disabled
-                    && trigger.listens_to(event)
-            })
             .collect()
     }
 
@@ -681,7 +683,9 @@ impl Database {
 /// All databases known to this server.
 #[derive(Debug, Clone)]
 pub struct Catalog {
-    databases: BTreeMap<String, Database>,
+    // A transaction's first write must not clone the object maps of every
+    // other database hosted by the same server.
+    databases: BTreeMap<String, Arc<Database>>,
 }
 
 impl Default for Catalog {
@@ -691,6 +695,21 @@ impl Default for Catalog {
 }
 
 impl Catalog {
+    /// Before a full transaction snapshot is needed, keyed INSERTs have
+    /// already recorded every row needed to reconstruct the original state.
+    pub(crate) fn undo_keyed_inserts(&mut self, touched: &Touched) {
+        if touched.rows.is_empty() {
+            return;
+        }
+        if let Some(db) = self.database_mut(&touched.database) {
+            for (key, rows) in &touched.rows {
+                if let Some(table) = db.table_mut(key) {
+                    restore_rows(table, rows);
+                }
+            }
+        }
+    }
+
     /// Puts back the objects a rolled-back transaction touched.
     ///
     /// Each touched object is restored from the snapshot, or removed when the
@@ -861,7 +880,7 @@ impl Catalog {
     pub fn new() -> Self {
         let mut databases = BTreeMap::new();
         for name in ["master", "tempdb", "demo"] {
-            databases.insert(normalize(name), Database::new(name));
+            databases.insert(normalize(name), Arc::new(Database::new(name)));
         }
         Self { databases }
     }
@@ -870,13 +889,13 @@ impl Catalog {
     pub fn ensure_database(&mut self, name: &str) {
         self.databases
             .entry(normalize(name))
-            .or_insert_with(|| Database::new(name));
+            .or_insert_with(|| Arc::new(Database::new(name)));
     }
 
     /// Adds or replaces a database, as `RESTORE DATABASE … WITH REPLACE` does.
     pub fn insert_database(&mut self, database: Database) {
         let key = normalize(database.name.as_str());
-        self.databases.insert(key, database);
+        self.databases.insert(key, Arc::new(database));
     }
 
     /// `DROP DATABASE`: removes the database and everything in it.
@@ -886,11 +905,11 @@ impl Catalog {
 
     #[must_use]
     pub fn database(&self, name: &str) -> Option<&Database> {
-        self.databases.get(&normalize(name))
+        self.databases.get(&normalize(name)).map(Arc::as_ref)
     }
 
     pub fn database_mut(&mut self, name: &str) -> Option<&mut Database> {
-        self.databases.get_mut(&normalize(name))
+        self.databases.get_mut(&normalize(name)).map(Arc::make_mut)
     }
 
     #[must_use]
@@ -899,7 +918,7 @@ impl Catalog {
     }
 
     pub fn databases(&self) -> impl Iterator<Item = &Database> {
-        self.databases.values()
+        self.databases.values().map(Arc::as_ref)
     }
 }
 

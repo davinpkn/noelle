@@ -155,3 +155,61 @@ pub fn self_signed_certificate()
 pub(crate) fn acceptor(tls: &Arc<RustlsConfig>) -> TlsAcceptor {
     TlsAcceptor::from(Arc::clone(tls))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noelle_tds::packet::{MessageStream, PacketType};
+    use noelle_tds::prelogin::{Encryption, TDS_VERSION_7_4, encode_response};
+    use noelle_tds::tls::PreloginFramed;
+    use noelle_tds::token::token_id;
+
+    #[tokio::test]
+    async fn encrypt_off_wraps_login_but_not_the_acknowledgement() -> anyhow::Result<()> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert = self_signed_certificate()?;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.0[0].clone())?;
+        let shared = Arc::new(Shared {
+            tls: Arc::new(tls_config(cert)?),
+            engine: Engine::new(),
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            session::handle(stream, shared).await
+        });
+        let mut stream = MessageStream::new(tokio::net::TcpStream::connect(address).await?);
+        stream
+            .write_typed_message(PacketType::Prelogin, &encode_response(Encryption::Off))
+            .await?;
+        let response = stream.read_typed_message().await?.context("no PRELOGIN")?;
+        assert_eq!(
+            noelle_tds::prelogin::PreloginRequest::parse(&response.payload)?.encryption,
+            Encryption::Off
+        );
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(
+                "localhost".try_into()?,
+                PreloginFramed::new(stream.into_inner()),
+            )
+            .await?;
+        tls.get_mut().0.set_passthrough();
+        let mut encrypted = MessageStream::new(tls);
+        let mut login = [0_u8; 94];
+        login[..4].copy_from_slice(&94_u32.to_le_bytes());
+        login[4..8].copy_from_slice(&TDS_VERSION_7_4.to_le_bytes());
+        encrypted
+            .write_typed_message(PacketType::Login7, &login)
+            .await?;
+        let mut plain = MessageStream::new(encrypted.into_inner().into_inner().0.into_inner());
+        let reply = plain.read_typed_message().await?.context("no LOGINACK")?;
+        assert_eq!(reply.payload.first(), Some(&token_id::LOGINACK));
+        drop(plain);
+        server.await?
+    }
+}

@@ -441,6 +441,14 @@ impl Session {
         self.touched.routine(&database, name);
     }
 
+    fn capture_before_write(&mut self, catalog: &Catalog) {
+        if self.transaction_count > 0 && self.snapshot.is_none() {
+            let mut snapshot = catalog.clone();
+            snapshot.undo_keyed_inserts(&self.touched);
+            self.snapshot = Some(snapshot);
+        }
+    }
+
     pub(crate) fn touch_trigger(&mut self, name: &str) {
         let database = self.database.clone();
         self.touched.trigger(&database, name);
@@ -539,6 +547,8 @@ pub struct BatchOutcome {
     pub infos: Vec<InfoMessage>,
     pub rows_affected: u64,
     pub error: Option<EngineError>,
+    /// Non-terminating errors preceding the final ERROR token.
+    pub preceding_errors: Vec<EngineError>,
     /// The last procedure's `RETURN` value, when one ran at the top level.
     pub return_status: Option<i32>,
     /// `OUTPUT` parameters written by the RPC's procedure.
@@ -555,6 +565,7 @@ impl BatchOutcome {
     pub(crate) fn merge(&mut self, other: Self) {
         self.result_sets.extend(other.result_sets);
         self.infos.extend(other.infos);
+        self.preceding_errors.extend(other.preceding_errors);
         self.rows_affected = self.rows_affected.saturating_add(other.rows_affected);
         if self.error.is_none() {
             self.error = other.error;
@@ -1046,18 +1057,17 @@ impl Engine {
     }
 
     fn restore_transaction(&self, session: &mut Session) {
-        let Some(snapshot) = session.snapshot.take() else {
-            session.touched = crate::catalog::Touched::default();
-            return;
-        };
+        let snapshot = session.snapshot.take();
         let touched = std::mem::take(&mut session.touched);
         if touched.is_empty() {
             return;
         }
-        self.catalog
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .restore_touched(&snapshot, &touched);
+        let mut catalog = self.catalog_mut();
+        if let Some(snapshot) = snapshot {
+            catalog.restore_touched(&snapshot, &touched);
+        } else {
+            catalog.undo_keyed_inserts(&touched);
+        }
     }
 
     pub fn catalog(&self) -> RwLockReadGuard<'_, Catalog> {
@@ -1094,13 +1104,14 @@ impl Engine {
     /// afterwards. This is SQL Server's scope for `sp_executesql`.
     pub fn execute_dynamic_batch(&self, session: &mut Session, source: &str) -> BatchOutcome {
         let inherited = session.temp_table_names();
+        let options = session.options.clone();
         let outcome = self.execute(session, source);
+        session.options = options;
         session.retain_temp_tables(&inherited);
         outcome
     }
 
-    /// Parses and executes a batch. Execution stops at the first error, which
-    /// is what SQL Server does for a non-`TRY/CATCH` batch.
+    /// Parses and executes a batch, retaining nonfatal top-level raises.
     pub fn execute(&self, session: &mut Session, source: &str) -> BatchOutcome {
         let top_level = session.procedure_scopes.is_empty();
         let outcome = self.execute_batch(session, source);
@@ -1148,7 +1159,31 @@ impl Engine {
         outcome: &mut BatchOutcome,
     ) -> Result<Flow, EngineError> {
         let statements = self.parse_cached(source)?;
-        self.execute_block(session, &statements, outcome)
+        let mut flow = Flow::Normal;
+        for statement in statements.iter() {
+            match self.execute_statement(session, statement, outcome) {
+                Ok(Flow::Normal) => {}
+                Ok(other) => {
+                    flow = other;
+                    break;
+                }
+                Err(error)
+                    if matches!(statement, Statement::Raiserror { .. })
+                        && error.from_raiserror
+                        && error.class < 20
+                        && session.try_depth == 0
+                        && session.trigger_depth == 0
+                        && session.procedure_scopes.is_empty() =>
+                {
+                    outcome.preceding_errors.push(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(error) = outcome.preceding_errors.pop() {
+            return Err(error);
+        }
+        Ok(flow)
     }
 
     fn parse_cached(&self, source: &str) -> Result<Arc<Vec<Statement>>, EngineError> {
@@ -1180,7 +1215,9 @@ impl Engine {
         outcome: &mut BatchOutcome,
     ) -> Result<Flow, EngineError> {
         let outer = std::mem::take(&mut session.table_variables);
+        let options = session.options.clone();
         let result = self.execute_source(session, source, outcome);
+        session.options = options;
         session.table_variables = outer;
         result
     }
@@ -1595,6 +1632,7 @@ impl Engine {
                     }
                 }
                 let mut catalog = self.catalog_mut();
+                session.capture_before_write(&catalog);
                 let Some(database) = catalog.database_mut(&session.database) else {
                     return Err(EngineError::unknown_database(&session.database, 1));
                 };
@@ -1614,6 +1652,7 @@ impl Engine {
                 enable,
             } => {
                 let mut catalog = self.catalog_mut();
+                session.capture_before_write(&catalog);
                 let Some(database) = catalog.database_mut(&session.database) else {
                     return Err(EngineError::unknown_database(&session.database, 1));
                 };
@@ -1625,6 +1664,10 @@ impl Engine {
                 }
                 if let Some(name) = name {
                     session.touch_trigger(name);
+                } else if let Some(key) = database.object_key(table) {
+                    for trigger in database.triggers().filter(|trigger| trigger.table == key) {
+                        session.touch_trigger(&trigger.name);
+                    }
                 }
             }
             Statement::SetIdentityInsert { table, on } => {
@@ -2395,13 +2438,21 @@ impl Engine {
         exec: &ir::ExecStatement,
         called: &CalledProcedure,
     ) -> Result<(), EngineError> {
+        let mut named = HashMap::new();
+        if exec
+            .arguments
+            .iter()
+            .any(|arg| arg.output && arg.name.is_some())
+        {
+            for parameter in &called.parameters {
+                named.entry(normalize(&parameter.name)).or_insert(parameter);
+            }
+        }
         let mut next_positional = 0;
         for argument in &exec.arguments {
             let parameter = match &argument.name {
-                Some(name) => called
-                    .parameters
-                    .iter()
-                    .find(|parameter| normalize(&parameter.name) == normalize(name)),
+                Some(name) if argument.output => named.get(&normalize(name)).copied(),
+                Some(_) => continue,
                 None => {
                     let parameter = called.parameters.get(next_positional);
                     next_positional += 1;
@@ -2512,29 +2563,52 @@ impl Engine {
 
         // The second argument, when present, is the parameter declaration
         // list. It supplies the names for positionally bound values.
-        let mut names = Vec::new();
+        let mut declarations = Vec::new();
         if let Some(declaration) = arguments.get(1)
             && let ir::ExecArgumentValue::Expr(expr) = &declaration.value
         {
             let text = self.eval(session, expr)?.to_display_string();
-            names = sp_executesql_names(&text);
+            declarations = sp_executesql_parameters(&text);
         }
 
         let mut frame = HashMap::new();
+        let mut outputs = Vec::new();
+        let output_names: HashSet<_> = declarations
+            .iter()
+            .filter(|(_, output)| *output)
+            .map(|(name, _)| name.as_str())
+            .collect();
         for (offset, argument) in arguments.iter().skip(2).enumerate() {
             let ir::ExecArgumentValue::Expr(expr) = &argument.value else {
                 continue;
             };
             let value = self.eval(session, expr)?;
-            let name = argument.name.clone().or_else(|| names.get(offset).cloned());
+            let name = argument
+                .name
+                .as_deref()
+                .or_else(|| declarations.get(offset).map(|(name, _)| name.as_str()));
             if let Some(name) = name {
-                frame.insert(normalize(name.trim_start_matches('@')), value);
+                let key = normalize(name.trim_start_matches('@'));
+                if argument.output
+                    && let Expr::Variable(caller) = expr
+                    && output_names.contains(key.as_str())
+                {
+                    outputs.push((key.clone(), caller));
+                }
+                frame.insert(key, value);
             }
         }
 
         session.enter_scope(frame);
         let result = self.execute_nested_batch(session, &sql, outcome);
-        session.leave_scope();
+        let frame = session.leave_scope();
+        if result.is_ok() {
+            for (key, caller) in outputs {
+                if let Some(value) = frame.get(&key) {
+                    session.set_variable(caller, value.clone());
+                }
+            }
+        }
         result
     }
 
@@ -2545,25 +2619,27 @@ impl Engine {
         arguments: &[ProcedureArgument],
     ) -> Result<BoundArguments, EngineError> {
         let mut supplied: Vec<Option<&ProcedureArgument>> = vec![None; procedure.parameters.len()];
+        let mut named = HashMap::new();
+        if arguments.iter().any(|arg| arg.name.is_some()) {
+            for (index, parameter) in procedure.parameters.iter().enumerate() {
+                named.entry(normalize(&parameter.name)).or_insert(index);
+            }
+        }
         let mut next_positional = 0;
         for argument in arguments {
             let index = if let Some(name) = &argument.name {
-                procedure
-                    .parameters
-                    .iter()
-                    .position(|parameter| normalize(&parameter.name) == normalize(name))
-                    .ok_or_else(|| {
-                        EngineError::new(
-                            8145,
-                            16,
-                            2,
-                            format!(
-                                "'@{name}' is not a parameter for procedure {}.",
-                                procedure.qualified_name()
-                            ),
-                            1,
-                        )
-                    })?
+                named.get(&normalize(name)).copied().ok_or_else(|| {
+                    EngineError::new(
+                        8145,
+                        16,
+                        2,
+                        format!(
+                            "'@{name}' is not a parameter for procedure {}.",
+                            procedure.qualified_name()
+                        ),
+                        1,
+                    )
+                })?
             } else {
                 while next_positional < supplied.len() && supplied[next_positional].is_some() {
                     next_positional += 1;
@@ -2764,10 +2840,7 @@ impl Engine {
         // different database on the same server, and a failed statement must
         // not replace the whole catalog.
         let before = catalog.database(&session.database).cloned();
-        let in_transaction = session.transaction_count > 0;
-        if in_transaction && session.snapshot.is_none() {
-            session.snapshot = Some(catalog.clone());
-        }
+        session.capture_before_write(&catalog);
         match statement(&mut catalog, session) {
             Ok(value) => Ok(value),
             Err(error) => {
@@ -2777,6 +2850,32 @@ impl Engine {
                 Err(error)
             }
         }
+    }
+
+    /// DML validates replacement rows before publishing them. A database
+    /// clone here would pin every table, forcing even a one-row append to
+    /// copy its entire target. Keep only the transaction's first-write image.
+    fn with_staged_write<T>(
+        &self,
+        session: &mut Session,
+        insert_target: Option<&str>,
+        statement: impl FnOnce(&mut Catalog, &Session) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        let mut catalog = self.catalog_mut();
+        // A trigger starts a transaction per statement. Pinning a keyed
+        // table here would force every append to copy all previous rows.
+        if session.transaction_count > 0
+            && session.snapshot.is_none()
+            && !insert_target.is_some_and(|name| {
+                catalog
+                    .database(&session.database)
+                    .and_then(|db| db.table(name))
+                    .is_some_and(|table| table.primary_key.is_some())
+            })
+        {
+            session.capture_before_write(&catalog);
+        }
+        statement(&mut catalog, session)
     }
 
     fn database_name(session: &Session) -> String {
@@ -2994,61 +3093,60 @@ impl Engine {
         {
             self.capture_tx_snapshot(session);
         }
-        let mutation = self.with_write(session, |catalog, session| {
-            let database = catalog
-                .database_mut(&database_name)
-                .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
-            if session.isolation_level() == 5 && !database.allow_snapshot_isolation {
-                return Err(EngineError::snapshot_not_allowed(&database_name, 1));
-            }
-            // Take the table out instead of cloning every row: a loop of
-            // single-row inserts is otherwise quadratic. It goes back whatever
-            // happens; a failed insert may consume identity values, as SQL
-            // Server's does.
-            let key = database
-                .object_key(&insert.table)
-                .ok_or_else(|| EngineError::invalid_object(&insert.table, 1))?;
-            let stored = database
-                .tables
-                .remove(&key)
-                .ok_or_else(|| EngineError::invalid_object(&insert.table, 1))?;
-            let mut table = match Arc::try_unwrap(stored) {
-                Ok(table) => table,
-                Err(shared) => (*shared).clone(),
-            };
-            // A self-referencing FK is validated against the catalog, which
-            // must still hold the table; that rare case keeps a copy in place.
-            let bare = |name: &str| name.rsplit('.').next().unwrap_or(name).to_owned();
-            let self_referenced = table
-                .foreign_keys
-                .iter()
-                .any(|fk| normalize(&bare(&fk.referenced_table)) == normalize(&bare(&table.name)));
-            if self_referenced {
-                database.tables.insert(key.clone(), Arc::new(table.clone()));
-            }
-            let outcome = (|| {
+        let mutation =
+            self.with_staged_write(session, Some(&insert.table), |catalog, session| {
                 let database = catalog
-                    .database(&database_name)
+                    .database_mut(&database_name)
                     .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
-                let resolver = Resolver {
-                    catalog: Some(catalog),
-                    temp: Some(&session.temp_tables),
-                    database: &session.database,
+                if session.isolation_level() == 5 && !database.allow_snapshot_isolation {
+                    return Err(EngineError::snapshot_not_allowed(&database_name, 1));
+                }
+                // Take the table out instead of cloning every row: a loop of
+                // single-row inserts is otherwise quadratic. It goes back whatever
+                // happens, and only appends after validation and locking.
+                let key = database
+                    .object_key(&insert.table)
+                    .ok_or_else(|| EngineError::invalid_object(&insert.table, 1))?;
+                let stored = database
+                    .tables
+                    .remove(&key)
+                    .ok_or_else(|| EngineError::invalid_object(&insert.table, 1))?;
+                let mut table = match Arc::try_unwrap(stored) {
+                    Ok(table) => table,
+                    Err(shared) => (*shared).clone(),
                 };
-                let mutation =
-                    self.apply_insert(session, database, &mut table, &resolver, insert)?;
-                self.lock_write(session, &table, &mutation.deleted, &mutation.inserted)?;
-                table.rows.extend(mutation.inserted.iter().cloned());
-                table.remember_inserted_keys(&mutation.inserted);
-                Ok::<_, EngineError>(mutation)
-            })();
-            catalog
-                .database_mut(&database_name)
-                .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?
-                .tables
-                .insert(key, Arc::new(table));
-            outcome
-        })?;
+                // A self-referencing FK is validated against the catalog, which
+                // must still hold the table; that rare case keeps a copy in place.
+                let bare = |name: &str| name.rsplit('.').next().unwrap_or(name).to_owned();
+                let self_referenced = table.foreign_keys.iter().any(|fk| {
+                    normalize(&bare(&fk.referenced_table)) == normalize(&bare(&table.name))
+                });
+                if self_referenced {
+                    database.tables.insert(key.clone(), Arc::new(table.clone()));
+                }
+                let outcome = table.stage_insert(|table| {
+                    let database = catalog
+                        .database(&database_name)
+                        .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
+                    let resolver = Resolver {
+                        catalog: Some(catalog),
+                        temp: Some(&session.temp_tables),
+                        database: &session.database,
+                    };
+                    let mutation =
+                        self.apply_insert(session, database, table, &resolver, insert)?;
+                    self.lock_write(session, table, &mutation.deleted, &mutation.inserted)?;
+                    table.rows.extend(mutation.inserted.iter().cloned());
+                    table.remember_inserted_keys(&mutation.inserted);
+                    Ok::<_, EngineError>(mutation)
+                });
+                catalog
+                    .database_mut(&database_name)
+                    .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?
+                    .tables
+                    .insert(key, Arc::new(table));
+                outcome
+            })?;
         session.touch_table(&insert.table);
         self.record_last_identity(session, &insert.table, &mutation.inserted);
         self.record_insert_undo(session, &insert.table, &mutation.inserted);
@@ -3119,10 +3217,10 @@ impl Engine {
             insert_targets(table, insert)?
         };
         let identity_index = table.identity_column();
-        let supplied_rows = match &insert.source {
-            InsertSource::Values(rows) => rows.clone(),
-            InsertSource::Exec(_) | InsertSource::ExecDynamic(_) => Vec::new(),
-            InsertSource::DefaultValues => vec![Vec::new()],
+        let supplied_rows: &[Vec<Expr>] = match &insert.source {
+            InsertSource::Values(rows) => rows,
+            InsertSource::Exec(_) | InsertSource::ExecDynamic(_) => &[],
+            InsertSource::DefaultValues => &[Vec::new()],
             InsertSource::Query(_) => {
                 return Err(EngineError::unsupported("INSERT ... SELECT", 1));
             }
@@ -3138,6 +3236,7 @@ impl Engine {
             });
         }
 
+        let row_timer = profile::start();
         let mut parent_keys = ParentKeys::new();
         let mut rows = Vec::with_capacity(supplied_rows.len());
         for supplied in supplied_rows {
@@ -3146,7 +3245,7 @@ impl Engine {
             }
             let mut row = vec![SqlValue::Null; table.columns.len()];
             let mut provided = vec![false; table.columns.len()];
-            for (index, expr) in targets.iter().zip(&supplied) {
+            for (index, expr) in targets.iter().zip(supplied) {
                 if is_default_keyword(expr) {
                     if Some(*index) == identity_index {
                         // SQL Server rejects `DEFAULT` for an identity column;
@@ -3226,7 +3325,10 @@ impl Engine {
             rows.push(row);
         }
 
+        profile::finish(row_timer, "insert rows and constraints", rows.len());
+        let key_timer = profile::start();
         self.check_unique_inserts(table, &rows)?;
+        profile::finish(key_timer, "insert unique keys", rows.len());
 
         let output = self.output_for_insert(session, database, table, &insert.output, &rows)?;
         let affected = rows.len();
@@ -3255,7 +3357,7 @@ impl Engine {
         &self,
         session: &Session,
         database: &Database,
-        table: &mut Table,
+        table: &Table,
         resolver: &Resolver<'_>,
         update: &Update,
     ) -> Result<Mutation, EngineError> {
@@ -3332,6 +3434,7 @@ impl Engine {
         let mut matched = 0_usize;
         let mut changed = vec![false; table.rows.len()];
         let mut replacements: Vec<Option<Vec<SqlValue>>> = vec![None; table.rows.len()];
+        let positions = target_positions(table, &key_indices);
         for row in 0..relation.rows.len() {
             let matches = match &update.selection {
                 Some(predicate) => {
@@ -3355,12 +3458,8 @@ impl Engine {
                     row,
                 )?);
             }
-            let Some(index) = table.rows.iter().position(|candidate| {
-                key_indices
-                    .iter()
-                    .zip(&key)
-                    .all(|(position, value)| values_equal(&candidate[*position], value))
-            }) else {
+            let Some(index) = target_key(key.iter()).and_then(|key| positions.get(&key).copied())
+            else {
                 continue;
             };
             let mut new_row = replacements[index]
@@ -3461,10 +3560,12 @@ impl Engine {
         // `UPDATE l … FROM table l`: the statement names an alias in FROM.
         let target = update_target(update);
         if let Some(kind) = ScopedTable::of(&target) {
-            let mut table = session
+            let original = session
                 .scoped_table(kind, &target)
-                .cloned()
                 .ok_or_else(|| missing_table(&target, 1))?;
+            let point = scoped_update_position(session, original, update);
+            let candidate = point.map(|i| original.with_rows(vec![original.rows[i].clone()]));
+            let table = candidate.as_ref().unwrap_or(original);
             let mutation = {
                 let catalog = self.catalog();
                 let database = catalog
@@ -3475,11 +3576,21 @@ impl Engine {
                     temp: Some(&session.temp_tables),
                     database: &session.database,
                 };
-                self.apply_update(session, database, &mut table, &resolver, update)?
+                self.apply_update(session, database, table, &resolver, update)?
             };
-            table.rows.clone_from(&mutation.rows);
-            table.invalidate_unique_keys();
-            session.store_scoped_table(kind, &target, table);
+            if let Some(i) = point {
+                let mut original = session
+                    .take_scoped_table(kind, &target)
+                    .ok_or_else(|| missing_table(&target, 1))?;
+                if let Some(row) = mutation.rows.into_iter().next() {
+                    original.rows[i] = row;
+                }
+                session.store_scoped_table(kind, &target, original);
+            } else {
+                let table = table.with_rows(mutation.rows);
+                table.invalidate_unique_keys();
+                session.store_scoped_table(kind, &target, table);
+            }
             self.finish_mutation(session, outcome, mutation.affected, mutation.output);
             return Ok(());
         }
@@ -3519,19 +3630,18 @@ impl Engine {
             self.capture_tx_snapshot(session);
         }
         let snapshot_view = self.snapshot_view_for_write(session);
-        let mutation = self.with_write(session, |catalog, session| {
+        let mutation = self.with_staged_write(session, None, |catalog, session| {
             let database = catalog
                 .database(&database_name)
                 .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
             if session.isolation_level() == 5 && !database.allow_snapshot_isolation {
                 return Err(EngineError::snapshot_not_allowed(&database_name, 1));
             }
-            let mut table = database
+            let table = database
                 .table(&target)
-                .cloned()
                 .ok_or_else(|| EngineError::invalid_object(&target, 1))?;
             if let Some((_, ref snap_db)) = snapshot_view
-                && let Some(mut snap_table) = snap_db.table(&target).cloned()
+                && let Some(snap_table) = snap_db.table(&target)
             {
                 let mut snap_catalog = Catalog::new();
                 snap_catalog.insert_database(snap_db.clone());
@@ -3542,28 +3652,28 @@ impl Engine {
                 };
                 let _guard = ReadingSnapshotGuard::enter(session, true);
                 if let Ok(snap_mutation) =
-                    self.apply_update(session, snap_db, &mut snap_table, &snap_resolver, update)
+                    self.apply_update(session, snap_db, snap_table, &snap_resolver, update)
                 {
                     drop(_guard);
-                    self.lock_write(session, &snap_table, &snap_mutation.deleted, &[])?;
+                    self.lock_write(session, snap_table, &snap_mutation.deleted, &[])?;
                     self.check_snapshot_write_conflict(
                         session,
-                        &snap_table,
+                        snap_table,
                         &snap_mutation.deleted,
                     )?;
                 }
             }
-            let mutation = {
+            let mut mutation = {
                 let resolver = Resolver {
                     catalog: Some(catalog),
                     temp: Some(&session.temp_tables),
                     database: &session.database,
                 };
-                self.apply_update(session, database, &mut table, &resolver, update)?
+                self.apply_update(session, database, table, &resolver, update)?
             };
-            self.lock_write(session, &table, &mutation.deleted, &mutation.inserted)?;
-            self.check_snapshot_write_conflict(session, &table, &mutation.deleted)?;
-            table.rows.clone_from(&mutation.rows);
+            self.lock_write(session, table, &mutation.deleted, &mutation.inserted)?;
+            self.check_snapshot_write_conflict(session, table, &mutation.deleted)?;
+            let table = table.with_rows(std::mem::take(&mut mutation.rows));
             table.invalidate_unique_keys();
             catalog
                 .database_mut(&database_name)
@@ -3836,7 +3946,7 @@ impl Engine {
         &self,
         session: &Session,
         database: &Database,
-        table: &mut Table,
+        table: &Table,
         resolver: &Resolver<'_>,
         update: &Update,
     ) -> Result<Mutation, EngineError> {
@@ -3959,9 +4069,8 @@ impl Engine {
         outcome: &mut BatchOutcome,
     ) -> Result<(), EngineError> {
         if let Some(kind) = ScopedTable::of(&delete.table) {
-            let mut table = session
+            let table = session
                 .scoped_table(kind, &delete.table)
-                .cloned()
                 .ok_or_else(|| missing_table(&delete.table, 1))?;
             let mutation = {
                 let catalog = self.catalog();
@@ -3973,9 +4082,9 @@ impl Engine {
                     temp: Some(&session.temp_tables),
                     database: &session.database,
                 };
-                self.apply_delete(session, database, &mut table, &resolver, delete, false)?
+                self.apply_delete(session, database, table, &resolver, delete, false)?
             };
-            table.rows.clone_from(&mutation.rows);
+            let table = table.with_rows(mutation.rows);
             table.invalidate_unique_keys();
             session.store_scoped_table(kind, &delete.table, table);
             self.finish_mutation(session, outcome, mutation.affected, mutation.output);
@@ -4011,19 +4120,18 @@ impl Engine {
             self.capture_tx_snapshot(session);
         }
         let snapshot_view = self.snapshot_view_for_write(session);
-        let mutation = self.with_write(session, |catalog, session| {
+        let mutation = self.with_staged_write(session, None, |catalog, session| {
             let database = catalog
                 .database(&database_name)
                 .ok_or_else(|| EngineError::unknown_database(&database_name, 1))?;
             if session.isolation_level() == 5 && !database.allow_snapshot_isolation {
                 return Err(EngineError::snapshot_not_allowed(&database_name, 1));
             }
-            let mut table = database
+            let table = database
                 .table(&delete.table)
-                .cloned()
                 .ok_or_else(|| EngineError::invalid_object(&delete.table, 1))?;
             if let Some((_, ref snap_db)) = snapshot_view
-                && let Some(mut snap_table) = snap_db.table(&delete.table).cloned()
+                && let Some(snap_table) = snap_db.table(&delete.table)
             {
                 let mut snap_catalog = Catalog::new();
                 snap_catalog.insert_database(snap_db.clone());
@@ -4033,24 +4141,19 @@ impl Engine {
                     database: &session.database,
                 };
                 let _guard = ReadingSnapshotGuard::enter(session, true);
-                if let Ok(snap_mutation) = self.apply_delete(
-                    session,
-                    snap_db,
-                    &mut snap_table,
-                    &snap_resolver,
-                    delete,
-                    true,
-                ) {
+                if let Ok(snap_mutation) =
+                    self.apply_delete(session, snap_db, snap_table, &snap_resolver, delete, true)
+                {
                     drop(_guard);
-                    self.lock_write(session, &snap_table, &snap_mutation.deleted, &[])?;
+                    self.lock_write(session, snap_table, &snap_mutation.deleted, &[])?;
                     self.check_snapshot_write_conflict(
                         session,
-                        &snap_table,
+                        snap_table,
                         &snap_mutation.deleted,
                     )?;
                 }
             }
-            let mutation = {
+            let mut mutation = {
                 let resolver = Resolver {
                     catalog: Some(catalog),
                     temp: Some(&session.temp_tables),
@@ -4059,15 +4162,15 @@ impl Engine {
                 self.apply_delete(
                     session,
                     database,
-                    &mut table,
+                    table,
                     &resolver,
                     delete,
                     !triggers.is_empty(),
                 )?
             };
-            self.lock_write(session, &table, &mutation.deleted, &mutation.inserted)?;
-            self.check_snapshot_write_conflict(session, &table, &mutation.deleted)?;
-            table.rows.clone_from(&mutation.rows);
+            self.lock_write(session, table, &mutation.deleted, &mutation.inserted)?;
+            self.check_snapshot_write_conflict(session, table, &mutation.deleted)?;
+            let table = table.with_rows(std::mem::take(&mut mutation.rows));
             table.invalidate_unique_keys();
             catalog
                 .database_mut(&database_name)
@@ -4433,9 +4536,15 @@ impl Engine {
         let mut planned_inserts: Vec<PlannedInsert<'_>> = Vec::new();
         let mut total_actions = 0_usize;
 
-        // Pass 1: MATCHED pairs.
+        // Keep source-major, then target order, including duplicate matches.
+        let index = MergeIndex::build(&merge.on, &combined_rel, table, &source);
         for (s_idx, s_row) in source.rows.iter().enumerate() {
-            for (t_idx, t_row) in table.rows.iter().enumerate() {
+            let candidates: Box<dyn Iterator<Item = usize> + '_> = match &index {
+                Some(index) => Box::new(index.candidates(s_row).iter().copied()),
+                None => Box::new(0..table.rows.len()),
+            };
+            for t_idx in candidates {
+                let t_row = &table.rows[t_idx];
                 let mut combined = Vec::with_capacity(t_row.len() + s_row.len());
                 combined.extend_from_slice(t_row);
                 combined.extend_from_slice(s_row);
@@ -5004,7 +5113,7 @@ impl Engine {
         &self,
         session: &Session,
         database: &Database,
-        table: &mut Table,
+        table: &Table,
         resolver: &Resolver<'_>,
         delete: &Delete,
         defer_references: bool,
@@ -5037,7 +5146,7 @@ impl Engine {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let qualifier = delete.qualifier.as_deref().unwrap_or(&table.name);
-        let mut keys: Vec<Vec<SqlValue>> = Vec::new();
+        let mut keys = HashSet::new();
         for row in 0..relation.rows.len() {
             if crate::activity::is_cancelled(session.id) {
                 return Err(EngineError::cancelled());
@@ -5063,13 +5172,8 @@ impl Engine {
                     row,
                 )?);
             }
-            if !keys.iter().any(|current| {
-                current
-                    .iter()
-                    .zip(&key)
-                    .all(|(left, right)| values_equal(left, right))
-            }) {
-                keys.push(key);
+            if let Some(key) = target_key(key.iter()) {
+                keys.insert(key);
             }
         }
 
@@ -5079,12 +5183,8 @@ impl Engine {
         let mut deleted_rows = Vec::new();
         let mut affected = 0usize;
         for row in &table.rows {
-            let matches = keys.iter().any(|key| {
-                key_indices
-                    .iter()
-                    .zip(key)
-                    .all(|(index, value)| values_equal(&row[*index], value))
-            });
+            let matches = target_key(key_indices.iter().map(|i| &row[*i]))
+                .is_some_and(|key| keys.contains(&key));
             if !matches || limit.is_some_and(|limit| affected >= limit) {
                 rows.push(row.clone());
                 continue;
@@ -5130,7 +5230,7 @@ impl Engine {
         &self,
         session: &Session,
         database: &Database,
-        table: &mut Table,
+        table: &Table,
         resolver: &Resolver<'_>,
         delete: &Delete,
         defer_references: bool,
@@ -6349,7 +6449,12 @@ impl Engine {
         result
     }
 
-    fn after_triggers(&self, session: &Session, table: &str, event: TriggerEvent) -> Vec<Trigger> {
+    fn after_triggers(
+        &self,
+        session: &Session,
+        table: &str,
+        event: TriggerEvent,
+    ) -> Vec<Arc<Trigger>> {
         let nesting_off = session
             .options
             .get("nested_triggers")
@@ -6363,8 +6468,7 @@ impl Engine {
             return Vec::new();
         };
         database
-            .triggers_for(table, event)
-            .into_iter()
+            .matching_triggers(table, event, ir::TriggerTiming::After)
             .filter(|trigger| !session.active_triggers.contains(&normalize(&trigger.name)))
             .cloned()
             .collect()
@@ -6375,7 +6479,7 @@ impl Engine {
         session: &Session,
         target: &str,
         event: TriggerEvent,
-    ) -> Vec<Trigger> {
+    ) -> Vec<Arc<Trigger>> {
         let nesting_off = session
             .options
             .get("nested_triggers")
@@ -6389,8 +6493,7 @@ impl Engine {
             return Vec::new();
         };
         database
-            .instead_of_triggers_for(target, event)
-            .into_iter()
+            .matching_triggers(target, event, ir::TriggerTiming::InsteadOf)
             .filter(|trigger| !session.active_triggers.contains(&normalize(&trigger.name)))
             .cloned()
             .collect()
@@ -6656,6 +6759,7 @@ impl Engine {
             relational::execute_from_tables_with_ctes(session, database, &from, &update.with)?;
         let mut matched = 0_usize;
         let mut replacements: Vec<Option<Vec<SqlValue>>> = vec![None; table.rows.len()];
+        let positions = target_positions(table, &key_indices);
         for row in 0..relation.rows.len() {
             if crate::activity::is_cancelled(session.id) {
                 return Err(EngineError::cancelled());
@@ -6682,12 +6786,8 @@ impl Engine {
                     row,
                 )?);
             }
-            let Some(index) = table.rows.iter().position(|candidate| {
-                key_indices
-                    .iter()
-                    .zip(&key)
-                    .all(|(position, value)| values_equal(&candidate[*position], value))
-            }) else {
+            let Some(index) = target_key(key.iter()).and_then(|key| positions.get(&key).copied())
+            else {
                 continue;
             };
             let mut new_row = replacements[index]
@@ -6798,7 +6898,7 @@ impl Engine {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let qualifier = delete.qualifier.as_deref().unwrap_or(&table.name);
-        let mut keys: Vec<Vec<SqlValue>> = Vec::new();
+        let mut keys = HashSet::new();
         for row in 0..relation.rows.len() {
             if crate::activity::is_cancelled(session.id) {
                 return Err(EngineError::cancelled());
@@ -6824,13 +6924,8 @@ impl Engine {
                     row,
                 )?);
             }
-            if !keys.iter().any(|current| {
-                current
-                    .iter()
-                    .zip(&key)
-                    .all(|(left, right)| values_equal(left, right))
-            }) {
-                keys.push(key);
+            if let Some(key) = target_key(key.iter()) {
+                keys.insert(key);
             }
         }
         let mut deleted = Vec::new();
@@ -6838,12 +6933,8 @@ impl Engine {
             if limit.is_some_and(|limit| deleted.len() >= limit) {
                 break;
             }
-            let matches = keys.iter().any(|key| {
-                key_indices
-                    .iter()
-                    .zip(key)
-                    .all(|(index, value)| values_equal(&row[*index], value))
-            });
+            let matches = target_key(key_indices.iter().map(|i| &row[*i]))
+                .is_some_and(|key| keys.contains(&key));
             if matches {
                 deleted.push(row.clone());
             }
@@ -6860,7 +6951,7 @@ impl Engine {
         &self,
         session: &mut Session,
         table_name: &str,
-        triggers: &[Trigger],
+        triggers: &[Arc<Trigger>],
         inserted: &[Vec<SqlValue>],
         deleted: &[Vec<SqlValue>],
         updated_columns: &std::collections::BTreeSet<String>,
@@ -6896,7 +6987,7 @@ impl Engine {
         session: &mut Session,
         schema: &str,
         columns: &[TableColumn],
-        triggers: &[Trigger],
+        triggers: &[Arc<Trigger>],
         inserted: &[Vec<SqlValue>],
         deleted: &[Vec<SqlValue>],
         updated_columns: &std::collections::BTreeSet<String>,
@@ -8355,6 +8446,16 @@ pub(crate) mod profile {
         });
     }
 
+    pub(crate) fn start() -> Option<std::time::Instant> {
+        enabled().then(std::time::Instant::now)
+    }
+
+    pub(crate) fn finish(timer: Option<std::time::Instant>, phase: &str, rows: usize) {
+        if let Some(timer) = timer {
+            record_operator(|| format!("{phase} rows={rows}"), timer.elapsed());
+        }
+    }
+
     pub(super) fn report() {
         if !enabled() {
             return;
@@ -8366,7 +8467,7 @@ pub(crate) mod profile {
         }
         rows.sort_by_key(|row| std::cmp::Reverse(row.1.1));
         for (statement, (count, total)) in rows.into_iter().take(16) {
-            tracing::info!(count, milliseconds = total.as_millis(), %statement, "profile");
+            tracing::info!(count, milliseconds = total.as_millis(), microseconds = total.as_micros(), %statement, "profile");
         }
     }
 }
@@ -8445,6 +8546,54 @@ fn split_update_assignments<'a>(
         assignments.push((index, &assignment.value));
     }
     Ok((assignments, variables))
+}
+
+/// A single-row view is sufficient only when no assignment can change
+/// uniqueness and the comparison needs no cross-family conversion.
+fn scoped_update_position(session: &Session, table: &Table, update: &Update) -> Option<usize> {
+    if !update.from.is_empty()
+        || !table.uniques.is_empty()
+        || table.indexes.iter().any(|index| index.unique)
+    {
+        return None;
+    }
+    let Expr::Binary {
+        op: BinaryOp::Equal,
+        left,
+        right,
+    } = update.selection.as_ref()?
+    else {
+        return None;
+    };
+    let Expr::Identifier(name) = left.as_ref() else {
+        return None;
+    };
+    let [key] = table.primary_key.as_ref()?.columns.as_slice() else {
+        return None;
+    };
+    let column = table.column_index(name)?;
+    if table.column_index(key)? != column
+        || !matches!(
+            table.columns[column].data_type,
+            SqlType::Int | SqlType::BigInt
+        )
+        || split_update_assignments(table, update)
+            .ok()?
+            .0
+            .iter()
+            .any(|(i, _)| *i == column)
+    {
+        return None;
+    }
+    let value = match right.as_ref() {
+        Expr::Literal(value) => value,
+        Expr::Variable(name) => session.variable(name)?,
+        _ => return None,
+    };
+    if !matches!(value, SqlValue::Int(_) | SqlValue::BigInt(_)) {
+        return None;
+    }
+    table.primary_position(value)
 }
 
 /// The table an `UPDATE` targets: the name itself, or the table an alias in
@@ -8557,6 +8706,126 @@ fn key_tuple(row: &[SqlValue], columns: &[usize]) -> Vec<String> {
         .collect()
 }
 
+/// Narrow a simple MERGE equality to candidate target positions. Resolve
+/// against the combined fields just like ON, and never guess at conversions
+/// for mixed VALUES, ambiguous names, or more complex predicates.
+struct MergeIndex {
+    source_column: usize,
+    positions: HashMap<Decimal, Vec<usize>>,
+}
+
+impl MergeIndex {
+    fn build(
+        on: &Expr,
+        combined: &relational::Relation,
+        table: &Table,
+        source: &relational::Relation,
+    ) -> Option<Self> {
+        let Expr::Binary {
+            op: BinaryOp::Equal,
+            left,
+            right,
+        } = on
+        else {
+            return None;
+        };
+        let position = |expr: &Expr| match expr {
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 => combined
+                .field_index(Some(&parts[0]), &parts[1])
+                .ok()
+                .flatten(),
+            _ => None,
+        };
+        let (a, b) = (position(left)?, position(right)?);
+        let width = table.columns.len();
+        let target_column = a.min(b);
+        let source_column = a.max(b).checked_sub(width)?;
+        if target_column >= width
+            || source.rows.iter().any(|row| {
+                row.get(source_column)
+                    .is_none_or(|v| !v.is_null() && exact_numeric(v).is_none())
+            })
+        {
+            return None;
+        }
+        let mut positions = HashMap::<Decimal, Vec<usize>>::new();
+        for (index, row) in table.rows.iter().enumerate() {
+            let value = row.get(target_column)?;
+            if !value.is_null() {
+                positions
+                    .entry(exact_numeric(value)?)
+                    .or_default()
+                    .push(index);
+            }
+        }
+        Some(Self {
+            source_column,
+            positions,
+        })
+    }
+
+    fn candidates(&self, row: &[SqlValue]) -> &[usize] {
+        exact_numeric(&row[self.source_column])
+            .and_then(|key| self.positions.get(&key))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Joined UPDATE/DELETE project the target's own columns back out of the
+/// join. Both sides therefore have the same column types. Unlike a UNIQUE
+/// key, a tuple containing NULL must never match. Keep the executor's string
+/// equality (including numeric strings), not the GROUP BY collation.
+#[derive(Eq, Hash, PartialEq)]
+pub(crate) enum TargetPart {
+    Exact(Decimal),
+    Approx(u64),
+    Text(String),
+    Date(NaiveDate),
+    DateTime(NaiveDateTime),
+    Guid(Uuid),
+    Binary(Vec<u8>),
+}
+
+pub(crate) fn target_key<'a>(
+    values: impl Iterator<Item = &'a SqlValue>,
+) -> Option<Vec<TargetPart>> {
+    values
+        .map(|value| {
+            if let Some(number) = exact_numeric(value) {
+                return Some(TargetPart::Exact(number));
+            }
+            if let Some(number) = numeric_to_f64(value) {
+                // NaN is unequal even to itself; signed zeros compare equal.
+                return (!number.is_nan())
+                    .then(|| TargetPart::Approx(if number == 0.0 { 0 } else { number.to_bits() }));
+            }
+            match value {
+                SqlValue::String(text) => {
+                    Some(TargetPart::Text(text.trim_end_matches(' ').to_lowercase()))
+                }
+                SqlValue::Xml(text) => Some(TargetPart::Text(text.to_lowercase())),
+                SqlValue::Date(date) => Some(TargetPart::Date(*date)),
+                SqlValue::DateTime(dt) => Some(TargetPart::DateTime(*dt)),
+                SqlValue::Guid(id) => Some(TargetPart::Guid(*id)),
+                SqlValue::Binary(bytes) => Some(TargetPart::Binary(bytes.clone())),
+                // Other pairs do not compare equal in compare_values.
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn target_positions(table: &Table, columns: &[usize]) -> HashMap<Vec<TargetPart>, usize> {
+    let mut positions = HashMap::with_capacity(table.rows.len());
+    for (index, row) in table.rows.iter().enumerate() {
+        if let Some(key) = target_key(columns.iter().map(|i| &row[*i])) {
+            // Keyless INSTEAD OF targets historically pick the first match.
+            positions.entry(key).or_insert(index);
+        }
+    }
+    positions
+}
+
 /// The first row `checked` selects whose key another row of `rows` shares.
 fn first_duplicate(
     table: &Table,
@@ -8657,6 +8926,7 @@ fn table_columns_from_result(result: &ResultSet) -> Vec<TableColumn> {
         .iter()
         .map(|column| TableColumn {
             name: column.name.clone(),
+            declared_numeric: false,
             data_type: column.data_type,
             nullable: true,
             identity: None,
@@ -8827,15 +9097,28 @@ fn too_many_arguments(procedure: &ir::Procedure) -> EngineError {
     )
 }
 
-/// Parameter names from an `sp_executesql` declaration string, positionally.
-fn sp_executesql_names(declaration: &str) -> Vec<String> {
+/// Keep commas inside types such as decimal(18, 2) in the declaration.
+fn sp_executesql_parameters(declaration: &str) -> Vec<(String, bool)> {
+    let mut depth = 0_usize;
     declaration
-        .split(',')
+        .split(|c| match c {
+            '(' => {
+                depth += 1;
+                false
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                false
+            }
+            _ => c == ',' && depth == 0,
+        })
         .filter_map(|part| {
-            let part = part.trim();
-            let name = part.strip_prefix('@')?;
-            let name = name.split_whitespace().next()?;
-            Some(name.to_owned())
+            let mut words = part.trim().strip_prefix('@')?.split_whitespace();
+            let name = normalize(words.next()?);
+            let output = words.next_back().is_some_and(|word| {
+                word.eq_ignore_ascii_case("out") || word.eq_ignore_ascii_case("output")
+            });
+            Some((name, output))
         })
         .collect()
 }

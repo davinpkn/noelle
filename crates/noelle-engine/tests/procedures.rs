@@ -327,6 +327,28 @@ EXEC dbo.p_two_sets
 }
 
 #[test]
+fn dynamic_output_returns_to_the_callers_variable() {
+    let engine = Engine::new();
+    let result = engine.execute(
+        &mut session(),
+        "
+        CREATE TABLE seqs (id int);
+        INSERT INTO seqs VALUES (1), (7);
+        DECLARE @max int, @other int = 3, @unchanged int = 9;
+        EXEC sp_executesql N'SELECT @m = ISNULL(MAX(id),0) FROM seqs',
+            N'@m int OUTPUT', @m = @max OUTPUT;
+        EXEC sp_executesql N'SET @x = @x + 1; SET @y = 0',
+            N'@x int OUT, @y int OUTPUT', @other OUTPUT, @unchanged;
+        SELECT @max, @other, @unchanged;",
+    );
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(
+        result.result_sets.last().unwrap().rows,
+        [vec![SqlValue::Int(7), SqlValue::Int(4), SqlValue::Int(9)]]
+    );
+}
+
+#[test]
 fn parameter_default_and_nested_sp_executesql() {
     let engine = Engine::new();
     let mut session = session();

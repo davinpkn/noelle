@@ -185,9 +185,9 @@ impl<S> MessageStream<S> {
 
             let header = PacketHeader::parse(raw)?;
             let body_len = usize::from(header.length) - HEADER_LEN;
-            let mut body = vec![0_u8; body_len];
-            self.inner.read_exact(&mut body).await?;
-            payload.extend_from_slice(&body);
+            let start = payload.len();
+            payload.resize(start + body_len, 0);
+            self.inner.read_exact(&mut payload[start..]).await?;
 
             if let Some(first) = first {
                 if first.packet_type != header.packet_type {
@@ -276,15 +276,12 @@ pub fn frame_message(
     first_packet_id: u8,
 ) -> Vec<u8> {
     let chunk_size = usize::from(packet_size).saturating_sub(HEADER_LEN).max(1);
-    let chunks: Vec<&[u8]> = if payload.is_empty() {
-        vec![&[]]
-    } else {
-        payload.chunks(chunk_size).collect()
-    };
-
-    let mut out = Vec::with_capacity(payload.len() + HEADER_LEN * chunks.len());
-    for (index, chunk) in chunks.iter().enumerate() {
-        let is_last = index + 1 == chunks.len();
+    let count = payload.len().div_ceil(chunk_size).max(1);
+    let mut out = Vec::with_capacity(payload.len() + HEADER_LEN * count);
+    for index in 0..count {
+        let start = index * chunk_size;
+        let chunk = &payload[start..(start + chunk_size).min(payload.len())];
+        let is_last = index + 1 == count;
         let header = PacketHeader {
             packet_type,
             status: if is_last {
@@ -326,6 +323,22 @@ mod tests {
         let framed = frame_message(PacketType::Reply, &[], 4096, 0, 1);
         assert_eq!(framed.len(), HEADER_LEN);
         assert_eq!(framed[1] & Status::EOM.bits(), Status::EOM.bits());
+    }
+
+    #[tokio::test]
+    async fn fragmented_message_stops_at_eom_and_leaves_next_header() {
+        let data = vec![42; 1500];
+        let mut wire = frame_message(PacketType::Rpc, &data, 512, 0, 1);
+        wire.extend(frame_message(PacketType::SqlBatch, &[], 512, 0, 1));
+        let mut stream = MessageStream::new(wire.as_slice());
+        assert_eq!(
+            stream.read_typed_message().await.unwrap().unwrap().payload,
+            data
+        );
+        let next = stream.read_typed_message().await.unwrap().unwrap();
+        assert_eq!(next.packet_type, PacketType::SqlBatch);
+        assert!(next.payload.is_empty());
+        assert!(stream.read_typed_message().await.unwrap().is_none());
     }
 
     #[test]

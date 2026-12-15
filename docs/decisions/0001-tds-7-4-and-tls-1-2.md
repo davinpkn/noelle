@@ -28,7 +28,6 @@ Implement **7.4 only**. Accept 7.1–7.3 clients and answer with a 7.4
 - Clients that require TDS 8.0 strict are rejected. If a client ever needs it,
   it is an additive code path, not a rewrite: detect TLS-first by the first
   wire byte and route to a strict session.
-- Turning off TLS entirely is not supported for `ENCRYPT_ON`/`REQ` clients,
-  but `ENCRYPT_OFF` and `ENCRYPT_NOT_SUP` sessions are accepted unencrypted for
-  debugging. This is a deliberate divergence from SQL Server, which still
-  TLS-wraps the login packet when encryption is off.
+- `ENCRYPT_ON`/`REQ` encrypt the whole session. `ENCRYPT_OFF` encrypts
+  LOGIN7 only, then switches back to plaintext before LOGINACK.
+  `ENCRYPT_NOT_SUP` uses plaintext throughout.

@@ -1713,6 +1713,7 @@ fn lower_drop_function(drop: &SqlDropFunction, line: u32) -> Result<ir::Statemen
 fn lower_column(column: &ast::ColumnDef, line: u32) -> Result<ir::ColumnDefinition, EngineError> {
     let mut definition = ir::ColumnDefinition {
         name: column.name.value.clone(),
+        declared_numeric: matches!(column.data_type, DataType::Numeric(_)),
         data_type: lower_data_type(&column.data_type, line)?,
         nullable: None,
         identity: None,

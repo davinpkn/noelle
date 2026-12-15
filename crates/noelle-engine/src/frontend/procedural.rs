@@ -2560,8 +2560,8 @@ impl Parser<'_> {
         // `OFFSET @n ROWS FETCH NEXT @m ROWS ONLY`: sqlparser wants a literal
         // there, so the suffix is read here and attached to the parsed query.
         if let Some((pagination_start, offset, fetch)) = self.read_pagination(start, end)? {
-            let text = self.slice(start, pagination_start);
-            let statement = sqlparser_adapter::parse_statement_text(text, line)?;
+            let text = self.query_text(start, pagination_start);
+            let statement = sqlparser_adapter::parse_statement_text(&text, line)?;
             let ir::Statement::Select(mut query) = statement else {
                 return Err(EngineError::unsupported(
                     "OFFSET on a statement that is not a query",
@@ -2576,7 +2576,7 @@ impl Parser<'_> {
         let text = if self.tokens[start].is_word("DELETE") {
             self.delete_text(start + 1, end)
         } else {
-            self.slice(start, end).to_owned()
+            self.query_text(start, end)
         };
         let statement = sqlparser_adapter::parse_statement_text(&text, line)?;
         self.pos = raw_end;
@@ -3301,6 +3301,24 @@ impl Parser<'_> {
         }))
     }
 
+    /// sqlparser treats the alias in `(VALUES ...) offset(n)` as pagination.
+    /// Quote only that token, leaving strings, comments and real clauses alone.
+    fn query_text(&self, start: usize, end: usize) -> String {
+        let mut text = self.slice(start, end).to_owned();
+        for tokens in self.tokens[start..end].windows(3).rev() {
+            if tokens[0].is_symbol(")")
+                && !tokens[1].quoted
+                && tokens[1].is_word("OFFSET")
+                && tokens[2].is_symbol("(")
+            {
+                let base = self.tokens[start].start;
+                text.insert(tokens[1].end - base, ']');
+                text.insert(tokens[1].start - base, '[');
+            }
+        }
+        text
+    }
+
     /// Reads a trailing `OFFSET <expr> ROWS [FETCH NEXT <expr> ROWS ONLY]`.
     ///
     /// Returns the token index the query ends at, plus the two expressions, or
@@ -3313,12 +3331,23 @@ impl Parser<'_> {
     ) -> Result<Option<(usize, ir::Expr, Option<ir::Fetch>)>, EngineError> {
         let mut depth = 0_i32;
         let mut offset_index = None;
+        let mut ordered = false;
         for (index, token) in self.tokens.iter().enumerate().take(end).skip(start) {
             if token.is_symbol("(") {
                 depth += 1;
             } else if token.is_symbol(")") {
                 depth = (depth - 1).max(0);
-            } else if depth == 0 && token.is_word("OFFSET") {
+            } else if depth == 0
+                && token.is_word("ORDER")
+                && self.tokens.get(index + 1).is_some_and(|t| t.is_word("BY"))
+            {
+                ordered = true;
+            } else if depth == 0
+                && ordered
+                && !token.quoted
+                && token.is_word("OFFSET")
+                && !self.tokens.get(index + 1).is_some_and(|t| t.is_symbol("."))
+            {
                 offset_index = Some(index);
             }
         }

@@ -188,6 +188,39 @@ fn truncation_is_8152() {
 }
 
 #[test]
+fn failed_staged_writes_keep_earlier_rows_until_rollback() {
+    let engine = engine();
+    let mut session = session();
+    let setup = engine.execute(
+        &mut session,
+        "
+        CREATE TABLE batch_items (id int PRIMARY KEY, v int UNIQUE);
+        INSERT INTO batch_items VALUES (1,10);
+        BEGIN TRAN;
+        INSERT INTO batch_items VALUES (2,20);",
+    );
+    assert!(setup.error.is_none(), "{:?}", setup.error);
+    for sql in [
+        "INSERT INTO batch_items VALUES (3,30),(4,20)",
+        "UPDATE batch_items SET v=30",
+    ] {
+        assert_eq!(
+            engine.execute(&mut session, sql).error.unwrap().number,
+            2627
+        );
+        assert_eq!(
+            scalar(&engine, &mut session, "SELECT SUM(v) FROM batch_items"),
+            SqlValue::Int(30)
+        );
+    }
+    engine.rollback_transaction(&mut session).unwrap();
+    assert_eq!(
+        scalar(&engine, &mut session, "SELECT SUM(v) FROM batch_items"),
+        SqlValue::Int(10)
+    );
+}
+
+#[test]
 fn rollback_restores_row() {
     let engine = engine();
     let mut session = session();
@@ -782,6 +815,37 @@ fn delete_and_update_honour_top() {
         "DECLARE @n int = 5\nUPDATE TOP (@n) dbo.top_rows SET note = 7",
     );
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
+}
+
+#[test]
+fn joined_writes_keep_composite_keys_and_duplicate_matches_in_target_order() {
+    let engine = engine();
+    let mut session = session();
+    let result = engine.execute(
+        &mut session,
+        "
+        CREATE TABLE pairs (a int NOT NULL, b varchar(8) NOT NULL, v int, PRIMARY KEY (a,b));
+        CREATE TABLE hits (a int, b varchar(8));
+        INSERT INTO pairs VALUES (2, 'Y', 0), (1, 'X', 0), (1, 'Y', 0);
+        INSERT INTO hits VALUES (1, 'x'), (1, 'X'), (2, 'Y'), (NULL, 'Y');
+        UPDATE p SET v = 1 FROM pairs p JOIN hits h ON p.a=h.a AND p.b=h.b;
+        SELECT a,b,v FROM pairs ORDER BY a,b;
+        DELETE p FROM pairs p JOIN hits h ON p.a=h.a AND p.b=h.b;
+        SELECT a,b FROM pairs;",
+    );
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(
+        result.result_sets[0]
+            .rows
+            .iter()
+            .map(|r| r[2].clone())
+            .collect::<Vec<_>>(),
+        [SqlValue::Int(1), SqlValue::Int(0), SqlValue::Int(1)]
+    );
+    assert_eq!(
+        result.result_sets[1].rows,
+        [vec![SqlValue::Int(1), SqlValue::String("Y".into())]]
+    );
 }
 
 #[test]

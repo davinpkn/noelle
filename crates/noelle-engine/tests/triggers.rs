@@ -444,6 +444,33 @@ INSERT INTO dbo.subject (id) VALUES (7)
 }
 
 #[test]
+fn rollback_restores_every_trigger_disabled_by_table() {
+    let engine = Engine::new();
+    let mut session = Session::new("demo", "sa");
+    let result = engine.execute(
+        &mut session,
+        "
+        CREATE TABLE subject (id int);
+        CREATE TABLE audit (id int);
+        GO
+        CREATE TRIGGER one ON subject AFTER INSERT AS INSERT INTO audit VALUES (1)
+        GO
+        CREATE TRIGGER two ON subject AFTER INSERT AS INSERT INTO audit VALUES (2)
+        GO
+        BEGIN TRAN;
+        ALTER TABLE subject DISABLE TRIGGER ALL;
+        ROLLBACK;
+        INSERT INTO subject VALUES (1);
+        SELECT id FROM audit ORDER BY id;",
+    );
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(
+        result.result_sets[0].rows,
+        [vec![SqlValue::Int(1)], vec![SqlValue::Int(2)]]
+    );
+}
+
+#[test]
 fn disabled_trigger_does_not_fire_until_enabled() {
     let engine = Engine::new();
     let mut session = Session::new("demo", "sa");
@@ -598,6 +625,32 @@ fn a_triggers_dml_fires_the_written_tables_triggers() {
     );
     let rows = audit_rows(&engine, &mut session);
     assert_eq!(rows.len(), 2, "the nested trigger fired once: {rows:?}");
+}
+
+#[test]
+fn failed_trigger_rolls_back_keyed_appends_before_and_after_snapshot_capture() {
+    for audit_key in ["PRIMARY KEY", ""] {
+        let engine = Engine::new();
+        let mut session = Session::new("master", "sa");
+        for sql in [
+            "CREATE TABLE events (id int PRIMARY KEY)",
+            &format!("CREATE TABLE audit (id int {audit_key})"),
+            "CREATE TRIGGER log_event ON events AFTER INSERT AS BEGIN
+               INSERT INTO audit SELECT id FROM inserted;
+               IF EXISTS (SELECT 1 FROM inserted WHERE id = 2) THROW 50000, 'rule', 1;
+             END",
+            "INSERT INTO events VALUES (1)",
+        ] {
+            let outcome = engine.execute(&mut session, sql);
+            assert!(outcome.error.is_none(), "{sql}: {:?}", outcome.error);
+        }
+        let outcome = engine.execute(&mut session, "INSERT INTO events VALUES (2)");
+        assert_eq!(outcome.error.map(|e| e.number), Some(50000));
+        for table in ["events", "audit"] {
+            let result = engine.execute(&mut session, &format!("SELECT id FROM {table}"));
+            assert_eq!(result.result_sets[0].rows, [vec![SqlValue::Int(1)]]);
+        }
+    }
 }
 
 #[test]

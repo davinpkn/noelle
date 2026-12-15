@@ -30,6 +30,7 @@ packages = [
   "jq",
   "nixpkgs-fmt",
   "nodejs_22",
+  "python3",
   "taplo",
 ]
 
