@@ -5,7 +5,7 @@
 //! adapter with Msg 51000 naming it, so a schema script cannot silently load a
 //! shape noelle does not model.
 
-use noelle_types::SqlValue;
+use noelle_types::{SqlType, SqlValue};
 
 use crate::error::EngineError;
 use crate::ir;
@@ -30,6 +30,7 @@ pub(crate) fn build_table(create: &ir::CreateTable, line: u32) -> Result<Table, 
             name: definition.name.clone(),
             declared_numeric: definition.declared_numeric,
             data_type: definition.data_type,
+            is_numeric: definition.is_numeric,
             nullable,
             identity: definition.identity,
             default: definition.default.clone(),
@@ -48,6 +49,7 @@ pub(crate) fn build_table(create: &ir::CreateTable, line: u32) -> Result<Table, 
                         .unwrap_or_else(|| format!("UQ_{name}_{}", column.name)),
                 ),
                 columns: vec![column.name.clone()],
+                clustered: false,
             });
         }
         if let Some(reference) = &definition.references {
@@ -91,11 +93,13 @@ pub(crate) fn build_table(create: &ir::CreateTable, line: u32) -> Result<Table, 
                 table_primary_key = Some(KeyConstraint {
                     name: constraint.name.clone(),
                     columns: columns.clone(),
+                    clustered: true,
                 });
             }
             ir::TableConstraintKind::Unique { columns } => table.uniques.push(KeyConstraint {
                 name: constraint.name.clone(),
                 columns: columns.clone(),
+                clustered: false,
             }),
             ir::TableConstraintKind::ForeignKey(reference) => {
                 table.foreign_keys.push(ForeignKey {
@@ -131,6 +135,7 @@ pub(crate) fn build_table(create: &ir::CreateTable, line: u32) -> Result<Table, 
                     .into_iter()
                     .map(|(column, _)| column)
                     .collect(),
+                clustered: true,
             })
         }
         (true, Some(primary_key)) => Some(primary_key),
@@ -269,6 +274,21 @@ pub(crate) fn alter_table(
         return Err(EngineError::invalid_object(&alter.table, line));
     };
     add_columns(table, &alter.columns, line)?;
+    for altered in &alter.alter_columns {
+        let Some(index) = table.column_index(&altered.name) else {
+            return Err(EngineError::new(
+                207,
+                16,
+                1,
+                format!("Invalid column name '{}'.", altered.name),
+                line,
+            ));
+        };
+        table.columns[index].data_type = altered.data_type;
+        if let Some(nullable) = altered.nullable {
+            table.columns[index].nullable = nullable;
+        }
+    }
     add_constraints(table, &alter.constraints, line)?;
     for default in &alter.defaults {
         let Some(index) = table.column_index(&default.column) else {
@@ -286,7 +306,9 @@ pub(crate) fn alter_table(
     for drop in &alter.drops {
         match drop {
             ir::AlterTableDrop::Constraint(name) => drop_constraint(table, name, line)?,
-            ir::AlterTableDrop::Column(name) => drop_column(table, name, line)?,
+            ir::AlterTableDrop::Column { name, if_exists } => {
+                drop_column(table, name, *if_exists, line)?;
+            }
         }
     }
     Ok(())
@@ -350,8 +372,16 @@ fn drop_constraint(table: &mut Table, name: &str, line: u32) -> Result<(), Engin
 
 /// `ALTER TABLE … DROP COLUMN`. A column a constraint or index depends on
 /// cannot be dropped (Msg 5074), which is also what SQL Server reports.
-fn drop_column(table: &mut Table, name: &str, line: u32) -> Result<(), EngineError> {
+fn drop_column(
+    table: &mut Table,
+    name: &str,
+    if_exists: bool,
+    line: u32,
+) -> Result<(), EngineError> {
     let Some(index) = table.column_index(name) else {
+        if if_exists {
+            return Ok(());
+        }
         return Err(EngineError::new(
             207,
             16,
@@ -459,44 +489,79 @@ fn add_columns(
             ));
         }
         let nullable = column.nullable.unwrap_or(true);
-        let backfill = match (&column.default, nullable, table.rows.is_empty()) {
-            (Some(default), _, _) => constant_value(default).ok_or_else(|| {
-                EngineError::unsupported(
-                    format!("ALTER TABLE ADD COLUMN DEFAULT {}", default.display_name()),
-                    line,
-                )
-            })?,
-            (None, false, false) => {
-                return Err(EngineError::new(
-                    4901,
-                    16,
-                    1,
-                    format!(
-                        "ALTER TABLE only allows columns to be added that can contain nulls, \
-                         or have a DEFAULT definition specified, or the column being added is an \
-                         identity or timestamp column, or alternatively if none of the previous \
-                         conditions are satisfied the table must be empty to allow addition of \
-                         this column. Column '{}' cannot be added to non-empty table '{}' \
-                         because it does not satisfy these conditions.",
-                        column.name, table.name
-                    ),
-                    line,
-                ));
+        let col_index = table.columns.len();
+        if let Some(identity) = column.identity {
+            let mut next = identity.seed;
+            let mut last = None;
+            for row in &mut table.rows {
+                let value = match column.data_type {
+                    SqlType::TinyInt => SqlValue::TinyInt(u8::try_from(next).unwrap_or(u8::MAX)),
+                    SqlType::SmallInt => {
+                        SqlValue::SmallInt(i16::try_from(next).unwrap_or(i16::MAX))
+                    }
+                    SqlType::Int => SqlValue::Int(i32::try_from(next).unwrap_or(i32::MAX)),
+                    SqlType::BigInt => SqlValue::BigInt(next),
+                    SqlType::Decimal { .. } => SqlValue::Decimal(rust_decimal::Decimal::from(next)),
+                    _ => SqlValue::BigInt(next),
+                };
+                row.push(value);
+                last = Some(next);
+                next = next.saturating_add(identity.increment);
             }
-            (None, _, _) => SqlValue::Null,
-        };
-        for row in &mut table.rows {
-            row.push(backfill.clone());
+            table.columns.push(TableColumn {
+                name: column.name.clone(),
+                data_type: column.data_type,
+                is_numeric: column.is_numeric,
+                declared_numeric: column.declared_numeric,
+                nullable,
+                identity: column.identity,
+                default: column.default.clone(),
+                default_constraint: column.default_constraint.clone(),
+            });
+            if let Some(last) = last {
+                table.observe_identity(col_index, last);
+            }
+        } else {
+            let backfill = match (&column.default, nullable, table.rows.is_empty()) {
+                (Some(default), _, _) => constant_value(default).ok_or_else(|| {
+                    EngineError::unsupported(
+                        format!("ALTER TABLE ADD COLUMN DEFAULT {}", default.display_name()),
+                        line,
+                    )
+                })?,
+                (None, false, false) => {
+                    return Err(EngineError::new(
+                        4901,
+                        16,
+                        1,
+                        format!(
+                            "ALTER TABLE only allows columns to be added that can contain nulls, \
+                             or have a DEFAULT definition specified, or the column being added is an \
+                             identity or timestamp column, or alternatively if none of the previous \
+                             conditions are satisfied the table must be empty to allow addition of \
+                             this column. Column '{}' cannot be added to non-empty table '{}' \
+                             because it does not satisfy these conditions.",
+                            column.name, table.name
+                        ),
+                        line,
+                    ));
+                }
+                (None, _, _) => SqlValue::Null,
+            };
+            for row in &mut table.rows {
+                row.push(backfill.clone());
+            }
+            table.columns.push(TableColumn {
+                name: column.name.clone(),
+                data_type: column.data_type,
+                is_numeric: column.is_numeric,
+                declared_numeric: column.declared_numeric,
+                nullable,
+                identity: column.identity,
+                default: column.default.clone(),
+                default_constraint: column.default_constraint.clone(),
+            });
         }
-        table.columns.push(TableColumn {
-            name: column.name.clone(),
-            declared_numeric: column.declared_numeric,
-            data_type: column.data_type,
-            nullable,
-            identity: column.identity,
-            default: column.default.clone(),
-            default_constraint: column.default_constraint.clone(),
-        });
         if column.primary_key || column.unique {
             let kind = if column.primary_key {
                 ir::TableConstraintKind::PrimaryKey {
@@ -582,6 +647,7 @@ pub(crate) fn add_constraints(
                         .clone()
                         .or_else(|| Some(format!("PK_{}", table.name))),
                     columns: columns.clone(),
+                    clustered: true,
                 });
             }
             ir::TableConstraintKind::Unique { columns } => {
@@ -592,6 +658,7 @@ pub(crate) fn add_constraints(
                         .clone()
                         .or_else(|| Some(format!("UQ_{}_{}", table.name, columns.join("_")))),
                     columns: columns.clone(),
+                    clustered: false,
                 });
             }
             ir::TableConstraintKind::ForeignKey(reference) => {
@@ -1067,7 +1134,7 @@ pub(crate) fn create_sequence(
     {
         return Err(EngineError::object_already_exists(&name, line));
     }
-    let data_type = create.data_type.unwrap_or(noelle_types::SqlType::BigInt);
+    let data_type = create.data_type.unwrap_or(SqlType::BigInt);
     let Some((type_min, type_max)) = super::Sequence::type_bounds(data_type) else {
         return Err(EngineError::new(
             11_701,

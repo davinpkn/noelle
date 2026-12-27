@@ -55,12 +55,37 @@ pub(crate) fn strip_hints(source: &str) -> String {
             }
             out.push(c);
             i += 1;
+        } else if let Some(hint_len) = join_hint_at(&chars, i) {
+            push_newlines(&mut out, &chars[i..i + hint_len]);
+            i += hint_len;
         } else {
             out.push(c);
             i += 1;
         }
     }
     out
+}
+
+/// Returns the length of a SQL Server join hint (`LOOP`, `HASH`, `MERGE`,
+/// `REMOTE`) at `i` when immediately followed by whitespace and `JOIN`.
+fn join_hint_at(chars: &[char], i: usize) -> Option<usize> {
+    let hint_len = if word_at(chars, i, "LOOP") || word_at(chars, i, "HASH") {
+        4
+    } else if word_at(chars, i, "MERGE") {
+        5
+    } else if word_at(chars, i, "REMOTE") {
+        6
+    } else {
+        return None;
+    };
+    let mut next = i + hint_len;
+    if !matches!(chars.get(next), Some(c) if c.is_whitespace()) {
+        return None;
+    }
+    while matches!(chars.get(next), Some(c) if c.is_whitespace()) {
+        next += 1;
+    }
+    word_at(chars, next, "JOIN").then_some(hint_len)
 }
 
 /// Replaces a hint list with ` ` plus its newlines, so line numbers hold.

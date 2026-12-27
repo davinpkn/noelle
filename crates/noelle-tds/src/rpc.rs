@@ -35,7 +35,7 @@ pub mod proc_id {
 pub enum RpcTarget {
     /// A well-known procedure addressed by its numeric id.
     System(u16),
-    /// A procedure addressed by name, e.g. `dbo.p_consulta_planejvoo`.
+    /// A procedure addressed by name, e.g. `dbo.usp_list_orders`.
     Named(String),
 }
 

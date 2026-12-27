@@ -310,6 +310,15 @@ impl Session {
             .map(std::time::Duration::from_millis)
     }
 
+    /// `@@LOCK_TIMEOUT`: `-1` when waiting indefinitely, else milliseconds.
+    #[must_use]
+    pub(crate) fn lock_timeout_ms(&self) -> i32 {
+        self.options
+            .get("lock_timeout")
+            .and_then(relational::int_of)
+            .unwrap_or(-1)
+    }
+
     #[must_use]
     pub fn option_is_on(&self, name: &str) -> bool {
         self.options
@@ -549,6 +558,9 @@ pub struct BatchOutcome {
     pub error: Option<EngineError>,
     /// Non-terminating errors preceding the final ERROR token.
     pub preceding_errors: Vec<EngineError>,
+    /// Additional non-fatal errors raised in the same batch (e.g. multiple
+    /// `RAISERROR` statements outside `TRY`).
+    pub extra_errors: Vec<EngineError>,
     /// The last procedure's `RETURN` value, when one ran at the top level.
     pub return_status: Option<i32>,
     /// `OUTPUT` parameters written by the RPC's procedure.
@@ -569,6 +581,12 @@ impl BatchOutcome {
         self.rows_affected = self.rows_affected.saturating_add(other.rows_affected);
         if self.error.is_none() {
             self.error = other.error;
+            self.extra_errors.extend(other.extra_errors);
+        } else {
+            if let Some(err) = other.error {
+                self.extra_errors.push(err);
+            }
+            self.extra_errors.extend(other.extra_errors);
         }
         if other.return_status.is_some() {
             self.return_status = other.return_status;
@@ -694,6 +712,7 @@ pub struct Engine {
     committed: RwLock<CommittedState>,
     /// `BACKUP DATABASE` snapshots, keyed by the normalized DISK path.
     backups: RwLock<HashMap<String, Database>>,
+    restoring: std::sync::Mutex<()>,
     /// Locks held by statements and open transactions.
     locks: Arc<LockManager>,
     /// Parsed batches by their text. A test suite sends the same statements
@@ -718,15 +737,22 @@ impl Engine {
 
     #[must_use]
     pub fn with_catalog(catalog: Catalog) -> Self {
+        let mut committed_catalog = Catalog::new();
+        for db in catalog.databases() {
+            if db.allow_snapshot_isolation || db.read_committed_snapshot {
+                committed_catalog.insert_database(db.clone());
+            }
+        }
         let committed = CommittedState {
             seq: 1,
-            catalog: catalog.clone(),
+            catalog: committed_catalog,
             row_versions: HashMap::new(),
         };
         Self {
             catalog: RwLock::new(catalog),
             committed: RwLock::new(committed),
             backups: RwLock::new(HashMap::new()),
+            restoring: std::sync::Mutex::new(()),
             locks: Arc::new(LockManager::new()),
             parsed: std::sync::Mutex::new(HashMap::new()),
         }
@@ -735,12 +761,7 @@ impl Engine {
     /// Ensures `name` exists in both the live and committed catalogs.
     pub fn ensure_database(&self, name: &str) {
         let mut catalog = self.catalog.write().unwrap_or_else(PoisonError::into_inner);
-        let mut committed = self
-            .committed
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
         catalog.ensure_database(name);
-        committed.catalog.ensure_database(name);
     }
 
     /// Executes a schema script inside one existing database.
@@ -803,6 +824,12 @@ impl Engine {
             return;
         }
         let live = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(live_db) = live.database(&touched.database) else {
+            return;
+        };
+        if !live_db.allow_snapshot_isolation && !live_db.read_committed_snapshot {
+            return;
+        }
         let mut committed = self
             .committed
             .write()
@@ -830,11 +857,9 @@ impl Engine {
                 .committed
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            let committed_db = committed
-                .catalog
-                .database(&session.database)
-                .ok_or_else(|| EngineError::unknown_database(&session.database, 1))?;
-            if committed_db.allow_snapshot_isolation {
+            if let Some(committed_db) = committed.catalog.database(&session.database)
+                && committed_db.allow_snapshot_isolation
+            {
                 let mut db = if session.transaction_count > 0
                     && let Some(tx_snap) = &session.tx_snapshot
                     && tx_snap.database_name == normalize(&session.database)
@@ -1097,6 +1122,36 @@ impl Engine {
         session.cursors.clear();
     }
 
+    /// Resets per-connection session state when a pooled client sends a TDS
+    /// packet with `RESET_CONNECTION` (`0x08`).
+    pub fn reset_session(&self, session: &mut Session, skip_tran: bool) {
+        if !skip_tran {
+            self.locks.release(session.id);
+            if session.transaction_count > 0 {
+                session.transaction_count = 0;
+                session.transaction_doomed = false;
+                session.savepoints.clear();
+                self.restore_transaction(session);
+            } else {
+                session.snapshot = None;
+                session.touched = crate::catalog::Touched::default();
+                session.savepoints.clear();
+            }
+            session.tx_snapshot = None;
+        }
+        session.identity_insert = None;
+        session.no_count = false;
+        session.options.clear();
+        session.context_info = None;
+        session.session_context.clear();
+        session.temp_tables.clear();
+        session.table_variables.clear();
+        session.cursors.clear();
+        session.fetch_status = -1;
+        session.error_info = None;
+        session.deadlock_victim = false;
+    }
+
     /// Executes a dynamic batch (`sp_executesql` or `EXEC (@sql)`).
     ///
     /// A local temp table created inside a dynamic batch is dropped when the
@@ -1104,10 +1159,12 @@ impl Engine {
     /// afterwards. This is SQL Server's scope for `sp_executesql`.
     pub fn execute_dynamic_batch(&self, session: &mut Session, source: &str) -> BatchOutcome {
         let inherited = session.temp_table_names();
-        let options = session.options.clone();
+        let saved_options = session.options.clone();
+        let saved_no_count = session.no_count;
         let outcome = self.execute(session, source);
-        session.options = options;
         session.retain_temp_tables(&inherited);
+        session.options = saved_options;
+        session.no_count = saved_no_count;
         outcome
     }
 
@@ -1414,13 +1471,25 @@ impl Engine {
                 }
             }
             Statement::SelectAssign(assign) => {
-                let result_set = self.execute_query(session, &assign.query)?;
-                for row in &result_set.rows {
-                    for (target, value) in assign.targets.iter().zip(row.iter()) {
-                        session.set_variable(target, value.clone());
+                let accumulated = {
+                    let catalog = self.catalog();
+                    if let Some(database) = catalog.database(&session.database) {
+                        relational::execute_select_assign_accumulating(session, database, assign)?
+                    } else {
+                        None
                     }
+                };
+                if let Some(row_count) = accumulated {
+                    session.row_count = u64::try_from(row_count).unwrap_or(0);
+                } else {
+                    let result_set = self.execute_query(session, &assign.query)?;
+                    for row in &result_set.rows {
+                        for (target, value) in assign.targets.iter().zip(row.iter()) {
+                            session.set_variable(target, value.clone());
+                        }
+                    }
+                    session.row_count = u64::try_from(result_set.rows.len()).unwrap_or(0);
                 }
-                session.row_count = u64::try_from(result_set.rows.len()).unwrap_or(0);
             }
             Statement::Insert(insert) => {
                 self.with_trigger_transaction(session, &insert.table, |session| {
@@ -1778,6 +1847,16 @@ impl Engine {
                         class: severity,
                         message: error.message,
                     });
+                } else if session.try_depth == 0
+                    && session.procedure_scopes.is_empty()
+                    && session.trigger_depth == 0
+                    && severity <= 18
+                {
+                    if outcome.error.is_none() {
+                        outcome.error = Some(error);
+                    } else {
+                        outcome.extra_errors.push(error);
+                    }
                 } else {
                     return Err(error);
                 }
@@ -1893,7 +1972,7 @@ impl Engine {
                     .insert(normalize(path), snapshot);
             }
             Statement::RestoreFileListOnly { path } => {
-                let logical_base = self.resolve_backup_logical_name(path)?;
+                let source = self.resolve_backup_logical_name(path)?;
                 let mut set = ResultSet::new(vec![
                     Column::new("LogicalName", SqlType::NVarChar { length: 128 }, false),
                     Column::new("PhysicalName", SqlType::NVarChar { length: 260 }, false),
@@ -1903,27 +1982,37 @@ impl Engine {
                     Column::new("MaxSize", SqlType::BigInt, false),
                     Column::new("FileId", SqlType::BigInt, false),
                 ]);
-                set.rows.push(vec![
-                    SqlValue::String(logical_base.clone()),
-                    SqlValue::String(format!("/var/opt/mssql/data/{logical_base}.mdf")),
-                    SqlValue::String("D".to_owned()),
-                    SqlValue::String("PRIMARY".to_owned()),
-                    SqlValue::BigInt(8 * 1024 * 1024),
-                    SqlValue::BigInt(35_184_372_080_640),
-                    SqlValue::BigInt(1),
-                ]);
-                set.rows.push(vec![
-                    SqlValue::String(format!("{logical_base}_Log")),
-                    SqlValue::String(format!("/var/opt/mssql/data/{logical_base}_Log.ldf")),
-                    SqlValue::String("L".to_owned()),
-                    SqlValue::Null,
-                    SqlValue::BigInt(8 * 1024 * 1024),
-                    SqlValue::BigInt(2_199_023_255_552),
-                    SqlValue::BigInt(2),
-                ]);
+                match source {
+                    BackupSource::Native(bytes) => set.rows = crate::backup::file_list(&bytes)?,
+                    BackupSource::Legacy(logical_base) => {
+                        set.rows.push(vec![
+                            SqlValue::String(logical_base.clone()),
+                            SqlValue::String(format!("/var/opt/mssql/data/{logical_base}.mdf")),
+                            SqlValue::String("D".to_owned()),
+                            SqlValue::String("PRIMARY".to_owned()),
+                            SqlValue::BigInt(8 * 1024 * 1024),
+                            SqlValue::BigInt(35_184_372_080_640),
+                            SqlValue::BigInt(1),
+                        ]);
+                        set.rows.push(vec![
+                            SqlValue::String(format!("{logical_base}_Log")),
+                            SqlValue::String(format!("/var/opt/mssql/data/{logical_base}_Log.ldf")),
+                            SqlValue::String("L".to_owned()),
+                            SqlValue::Null,
+                            SqlValue::BigInt(8 * 1024 * 1024),
+                            SqlValue::BigInt(2_199_023_255_552),
+                            SqlValue::BigInt(2),
+                        ]);
+                    }
+                }
                 outcome.result_sets.push(set);
             }
-            Statement::RestoreDatabase { database, path } => {
+            Statement::RestoreDatabase {
+                database,
+                path,
+                replace,
+                moves,
+            } => {
                 let snapshot = self
                     .backups
                     .read()
@@ -1940,23 +2029,63 @@ impl Engine {
                             .write()
                             .unwrap_or_else(PoisonError::into_inner);
                         committed.seq = committed.seq.saturating_add(1);
-                        committed.catalog.insert_database(restored);
+                        if restored.allow_snapshot_isolation || restored.read_committed_snapshot {
+                            committed.catalog.insert_database(restored);
+                        } else {
+                            committed.catalog.remove_database(database);
+                        }
                         Ok(())
                     })?;
                 } else {
-                    let sql_source = read_disk_restore_script(path)?;
-                    self.with_write(session, |catalog, _session| {
-                        let fresh = Database::new(database);
-                        catalog.insert_database(fresh.clone());
-                        let mut committed = self
-                            .committed
-                            .write()
-                            .unwrap_or_else(PoisonError::into_inner);
-                        committed.seq = committed.seq.saturating_add(1);
-                        committed.catalog.insert_database(fresh);
-                        Ok(())
-                    })?;
-                    let _ = crate::schema::load_lenient(self, database, &sql_source);
+                    match read_disk_restore(path)? {
+                        DiskRestore::Native(bytes) => {
+                            if session.transaction_count != 0 {
+                                return Err(EngineError::unsupported("restore in transaction", 1));
+                            }
+                            let _exclusive = self
+                                .restoring
+                                .try_lock()
+                                .map_err(|_| EngineError::unsupported("concurrent restore", 1))?;
+                            let staged = crate::backup::restore(&bytes, database, moves)?;
+                            let key = normalize(database);
+                            let mut catalog =
+                                self.catalog.write().unwrap_or_else(PoisonError::into_inner);
+                            if (!replace && catalog.contains_database(&key))
+                                || self.locks.database_busy(&key)
+                            {
+                                return Err(EngineError::unsupported(
+                                    "restore target exists or is busy",
+                                    1,
+                                ));
+                            }
+                            let mut committed = self
+                                .committed
+                                .write()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            committed.seq = committed.seq.saturating_add(1);
+                            committed.row_versions.retain(|(db, _, _), _| db != &key);
+                            if staged.allow_snapshot_isolation || staged.read_committed_snapshot {
+                                committed.catalog.insert_database(staged.clone());
+                            } else {
+                                committed.catalog.remove_database(&key);
+                            }
+                            catalog.insert_database(staged);
+                        }
+                        DiskRestore::Script(sql_source) => {
+                            self.with_write(session, |catalog, _session| {
+                                let fresh = Database::new(database);
+                                catalog.insert_database(fresh.clone());
+                                let mut committed = self
+                                    .committed
+                                    .write()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                committed.seq = committed.seq.saturating_add(1);
+                                committed.catalog.remove_database(database);
+                                Ok(())
+                            })?;
+                            let _ = crate::schema::load_lenient(self, database, &sql_source);
+                        }
+                    }
                 }
             }
             Statement::DropDatabase(database) => {
@@ -1983,13 +2112,25 @@ impl Engine {
                         let live_db = catalog
                             .database_mut(&target_db)
                             .ok_or_else(|| EngineError::unknown_database(&target_db, 1))?;
+                        let was_tracked =
+                            live_db.allow_snapshot_isolation || live_db.read_committed_snapshot;
                         live_db.allow_snapshot_isolation = *enabled;
+                        let keep =
+                            live_db.allow_snapshot_isolation || live_db.read_committed_snapshot;
                         let mut committed = self
                             .committed
                             .write()
                             .unwrap_or_else(PoisonError::into_inner);
-                        if let Some(committed_db) = committed.catalog.database_mut(&target_db) {
-                            committed_db.allow_snapshot_isolation = *enabled;
+                        if keep {
+                            if !was_tracked {
+                                committed.catalog.insert_database(live_db.clone());
+                            } else if let Some(committed_db) =
+                                committed.catalog.database_mut(&target_db)
+                            {
+                                committed_db.allow_snapshot_isolation = *enabled;
+                            }
+                        } else {
+                            committed.catalog.remove_database(&target_db);
                         }
                     }
                     ir::AlterDatabaseOption::ReadCommittedSnapshot(enabled) => {
@@ -1997,13 +2138,25 @@ impl Engine {
                         let live_db = catalog
                             .database_mut(&target_db)
                             .ok_or_else(|| EngineError::unknown_database(&target_db, 1))?;
+                        let was_tracked =
+                            live_db.allow_snapshot_isolation || live_db.read_committed_snapshot;
                         live_db.read_committed_snapshot = *enabled;
+                        let keep =
+                            live_db.allow_snapshot_isolation || live_db.read_committed_snapshot;
                         let mut committed = self
                             .committed
                             .write()
                             .unwrap_or_else(PoisonError::into_inner);
-                        if let Some(committed_db) = committed.catalog.database_mut(&target_db) {
-                            committed_db.read_committed_snapshot = *enabled;
+                        if keep {
+                            if !was_tracked {
+                                committed.catalog.insert_database(live_db.clone());
+                            } else if let Some(committed_db) =
+                                committed.catalog.database_mut(&target_db)
+                            {
+                                committed_db.read_committed_snapshot = *enabled;
+                            }
+                        } else {
+                            committed.catalog.remove_database(&target_db);
                         }
                     }
                     ir::AlterDatabaseOption::Other => {}
@@ -2266,7 +2419,35 @@ impl Engine {
             }
             return Ok(Flow::Normal);
         }
-        if procedure == "sp_configure" {
+        let bare_proc = normalize(resolve_name(&procedure));
+        if matches!(
+            bare_proc.as_str(),
+            "sp_cdc_enable_table" | "sp_cdc_disable_table"
+        ) {
+            let arguments = self.evaluate_arguments(session, &exec.arguments)?;
+            let schema = app_lock_argument(&arguments, "source_schema", 0)
+                .unwrap_or_else(|| "dbo".to_owned());
+            if let Some(source_name) = app_lock_argument(&arguments, "source_name", 1) {
+                let qualified = format!("{schema}.{source_name}");
+                let enable = bare_proc == "sp_cdc_enable_table";
+                let _ = self.with_write(session, |catalog, session| {
+                    if let Some(db) = catalog.database_mut(&session.database)
+                        && let Some(table) = db.table_mut(&qualified)
+                    {
+                        table.is_tracked_by_cdc = enable;
+                    }
+                    Ok(())
+                });
+            }
+            if session.procedure_scopes.is_empty() {
+                outcome.return_status = Some(0);
+            }
+            return Ok(Flow::Normal);
+        }
+        if matches!(
+            bare_proc.as_str(),
+            "sp_configure" | "sp_cdc_enable_db" | "sp_cdc_disable_db"
+        ) {
             if session.procedure_scopes.is_empty() {
                 outcome.return_status = Some(0);
             }
@@ -3120,7 +3301,7 @@ impl Engine {
                 let bare = |name: &str| name.rsplit('.').next().unwrap_or(name).to_owned();
                 let self_referenced = table.foreign_keys.iter().any(|fk| {
                     normalize(&bare(&fk.referenced_table)) == normalize(&bare(&table.name))
-                });
+                }) || Self::values_contain_subquery(&insert.source);
                 if self_referenced {
                     database.tables.insert(key.clone(), Arc::new(table.clone()));
                 }
@@ -3169,6 +3350,48 @@ impl Engine {
             self.finish_mutation(session, outcome, mutation.affected, mutation.output);
         }
         Ok(())
+    }
+
+    fn values_contain_subquery(source: &InsertSource) -> bool {
+        fn expr_has_subquery(expr: &Expr) -> bool {
+            match expr {
+                Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
+                Expr::Binary { left, right, .. } => {
+                    expr_has_subquery(left) || expr_has_subquery(right)
+                }
+                Expr::Unary { expr, .. }
+                | Expr::IsNull { expr, .. }
+                | Expr::Cast { expr, .. }
+                | Expr::TryCast { expr, .. }
+                | Expr::Collate { expr, .. } => expr_has_subquery(expr),
+                Expr::Between {
+                    expr, low, high, ..
+                } => expr_has_subquery(expr) || expr_has_subquery(low) || expr_has_subquery(high),
+                Expr::InList { expr, list, .. } => {
+                    expr_has_subquery(expr) || list.iter().any(expr_has_subquery)
+                }
+                Expr::Like { expr, pattern, .. } => {
+                    expr_has_subquery(expr) || expr_has_subquery(pattern)
+                }
+                Expr::Case {
+                    operand,
+                    conditions,
+                    else_result,
+                } => {
+                    operand.as_deref().is_some_and(expr_has_subquery)
+                        || conditions
+                            .iter()
+                            .any(|(c, r)| expr_has_subquery(c) || expr_has_subquery(r))
+                        || else_result.as_deref().is_some_and(expr_has_subquery)
+                }
+                Expr::Function { args, .. } => args.iter().any(expr_has_subquery),
+                _ => false,
+            }
+        }
+        match source {
+            InsertSource::Values(rows) => rows.iter().any(|row| row.iter().any(expr_has_subquery)),
+            _ => false,
+        }
     }
 
     /// `OUTPUT … INTO @table`: appends the output rows to the table variable.
@@ -7314,6 +7537,7 @@ impl Engine {
             "FETCH_STATUS" => SqlValue::Int(session.fetch_status),
             "DATEFIRST" => SqlValue::Int(7),
             "SPID" => SqlValue::Int(i32::try_from(session.id).unwrap_or(i32::MAX)),
+            "LOCK_TIMEOUT" => SqlValue::Int(session.lock_timeout_ms()),
             "ERROR" => SqlValue::Int(0),
             _ => {
                 return Err(EngineError::unsupported(format!("global @@{name}"), 1));
@@ -8928,6 +9152,7 @@ fn table_columns_from_result(result: &ResultSet) -> Vec<TableColumn> {
             name: column.name.clone(),
             declared_numeric: false,
             data_type: column.data_type,
+            is_numeric: false,
             nullable: true,
             identity: None,
             default: None,
@@ -9179,6 +9404,7 @@ fn compare(op: BinaryOp, left: &SqlValue, right: &SqlValue) -> Result<SqlValue, 
     if left.is_null() || right.is_null() {
         return Ok(SqlValue::Null);
     }
+    relational::validate_numeric_string_compare(left, right)?;
     let ordering = compare_values(left, right);
     let Some(ordering) = ordering else {
         return Ok(SqlValue::Null);
@@ -9380,24 +9606,38 @@ pub(crate) fn version_string() -> String {
     )
 }
 
+enum BackupSource {
+    Native(Vec<u8>),
+    Legacy(String),
+}
 impl Engine {
-    fn resolve_backup_logical_name(&self, path: &str) -> Result<String, EngineError> {
+    fn resolve_backup_logical_name(&self, path: &str) -> Result<BackupSource, EngineError> {
         if let Some(snapshot) = self
             .backups
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&normalize(path))
         {
-            return Ok(snapshot.name.clone());
+            return Ok(BackupSource::Legacy(snapshot.name.clone()));
         }
         let disk_path = std::path::Path::new(path);
-        if disk_path.exists() || companion_sql_path(disk_path).is_some() {
+        if disk_path.is_file() {
+            let bytes = crate::backup::read(disk_path)?;
+            if is_binary_bak_magic(&bytes)
+                || disk_path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("bak"))
+            {
+                return Ok(BackupSource::Native(bytes));
+            }
+        }
+        if disk_path.is_file() || companion_sql_path(disk_path).is_some() {
             let stem = disk_path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("database");
-            return Ok(stem.to_owned());
+            return Ok(BackupSource::Legacy(stem.to_owned()));
         }
         Err(backup_not_found(path))
     }
@@ -9433,28 +9673,29 @@ fn is_binary_bak_magic(bytes: &[u8]) -> bool {
     bytes.starts_with(b"MSSQLBAK") || bytes.starts_with(b"TAPE")
 }
 
-fn read_disk_restore_script(path: &str) -> Result<String, EngineError> {
+enum DiskRestore {
+    Script(String),
+    Native(Vec<u8>),
+}
+fn read_disk_restore(path: &str) -> Result<DiskRestore, EngineError> {
     let disk_path = std::path::Path::new(path);
     if disk_path.is_file() {
-        let bytes = std::fs::read(disk_path).map_err(|_| backup_not_found(path))?;
-        if is_binary_bak_magic(&bytes) {
-            if let Some(companion) = companion_sql_path(disk_path) {
-                return std::fs::read_to_string(&companion).map_err(|_| backup_not_found(path));
-            }
-            return Err(EngineError::unsupported(
-                "binary .bak restore without a companion .sql schema script",
-                1,
-            ));
+        let bytes = crate::backup::read(disk_path)?;
+        if is_binary_bak_magic(&bytes)
+            || disk_path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("bak"))
+        {
+            return Ok(DiskRestore::Native(bytes));
         }
-        return String::from_utf8(bytes).map_err(|_| {
-            EngineError::unsupported(
-                "binary .bak restore without a companion .sql schema script",
-                1,
-            )
-        });
+        return String::from_utf8(bytes)
+            .map(DiskRestore::Script)
+            .map_err(|_| EngineError::unsupported("native database restore", 1));
     }
     if let Some(companion) = companion_sql_path(disk_path) {
-        return std::fs::read_to_string(&companion).map_err(|_| backup_not_found(path));
+        return std::fs::read_to_string(&companion)
+            .map(DiskRestore::Script)
+            .map_err(|_| backup_not_found(path));
     }
     Err(backup_not_found(path))
 }

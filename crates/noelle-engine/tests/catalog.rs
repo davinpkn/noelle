@@ -909,13 +909,12 @@ fn restore_filelistonly_disk_sql_sys_databases_and_reconfigure() {
     );
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
 
-    // Write a temporary `.bak` + companion `.sql` script to test disk restore.
+    // A missing backup can still use its companion script.
     let dir = std::env::temp_dir().join(format!("noelle-restore-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
     let bak_path = dir.join("sample_db.bak");
     let sql_path = dir.join("sample_db.sql");
-    fs::write(&bak_path, b"MSSQLBAK\x02\x00\x00\x00").expect("write bak");
     fs::write(
         &sql_path,
         "CREATE TABLE dbo.items (id int PRIMARY KEY, label varchar(20) NOT NULL);\nGO\n\
@@ -960,6 +959,11 @@ fn restore_filelistonly_disk_sql_sys_databases_and_reconfigure() {
         vec![vec![SqlValue::String("restored".to_owned())]]
     );
 
+    fs::write(&bak_path, b"MSSQLBAK").expect("truncated backup");
+    for sql in ["RESTORE FILELISTONLY", "RESTORE DATABASE other_db"] {
+        let result = engine.execute(&mut session, &format!("{sql} FROM DISK = '{bak_str}'"));
+        assert_eq!(result.error.map(|e| e.number), Some(51_000));
+    }
     // A binary `.bak` without a companion `.sql` reports Msg 51000 cleanly.
     let raw_bak = dir.join("only_binary.bak");
     fs::write(&raw_bak, b"MSSQLBAK\x02\x00\x00\x00").expect("write raw bak");
@@ -970,4 +974,126 @@ fn restore_filelistonly_disk_sql_sys_databases_and_reconfigure() {
     );
     assert_eq!(outcome.error.map(|e| e.number), Some(51_000));
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn metadata_and_ddl_fidelity_for_numeric_defaults_clustered_cdc_and_identity() {
+    let engine = Engine::new();
+    let mut session = session();
+
+    let outcome = engine.execute(
+        &mut session,
+        "CREATE TABLE dbo.items ( \
+             code CHAR(1) NULL CONSTRAINT df_items_code DEFAULT ('N'), \
+             n NUMERIC(9, 0) NULL, \
+             d DECIMAL(9, 0) NULL \
+         ); \
+         INSERT INTO dbo.items (code, n, d) VALUES ('A', 1, 2), ('B', 3, 4); \
+         ALTER TABLE dbo.items ADD id BIGINT IDENTITY(1, 1) NOT NULL; \
+         ALTER TABLE dbo.items ADD CONSTRAINT pk_items PRIMARY KEY CLUSTERED (id);",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+    // Backfilled identity values on non-empty table.
+    let outcome = engine.execute(&mut session, "SELECT id, code FROM dbo.items ORDER BY id");
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(
+        outcome.result_sets[0].rows,
+        vec![
+            vec![SqlValue::BigInt(1), SqlValue::String("A".to_owned())],
+            vec![SqlValue::BigInt(2), SqlValue::String("B".to_owned())],
+        ]
+    );
+
+    // INFORMATION_SCHEMA.COLUMNS distinguishes numeric vs decimal and formats COLUMN_DEFAULT.
+    let outcome = engine.execute(
+        &mut session,
+        "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_DEFAULT \
+         FROM INFORMATION_SCHEMA.COLUMNS \
+         WHERE TABLE_NAME = 'items' AND COLUMN_NAME IN ('code', 'n', 'd') \
+         ORDER BY COLUMN_NAME",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(
+        outcome.result_sets[0].rows,
+        vec![
+            vec![
+                SqlValue::String("code".to_owned()),
+                SqlValue::String("char".to_owned()),
+                SqlValue::String("('N')".to_owned()),
+            ],
+            vec![
+                SqlValue::String("d".to_owned()),
+                SqlValue::String("decimal".to_owned()),
+                SqlValue::Null,
+            ],
+            vec![
+                SqlValue::String("n".to_owned()),
+                SqlValue::String("numeric".to_owned()),
+                SqlValue::Null,
+            ],
+        ]
+    );
+
+    // Primary key reports CLUSTERED in sys.indexes.
+    let outcome = engine.execute(
+        &mut session,
+        "SELECT type_desc FROM sys.indexes WHERE object_id = OBJECT_ID('dbo.items') AND is_primary_key = 1",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(
+        outcome.result_sets[0].rows,
+        vec![vec![SqlValue::String("CLUSTERED".to_owned())]]
+    );
+
+    // sp_cdc_enable_table updates sys.tables.is_tracked_by_cdc.
+    let outcome = engine.execute(
+        &mut session,
+        "EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = 'items'; \
+         SELECT is_tracked_by_cdc FROM sys.tables WHERE object_id = OBJECT_ID('dbo.items');",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(outcome.result_sets[0].rows, vec![vec![SqlValue::Bit(true)]]);
+
+    // Comparing bigint against a fractional string fails with Msg 8114 in SELECT and UPDATE.
+    let outcome = engine.execute(&mut session, "SELECT id FROM dbo.items WHERE id = '1.5'");
+    assert_eq!(outcome.error.map(|e| e.number), Some(8114));
+    let outcome = engine.execute(
+        &mut session,
+        "UPDATE dbo.items SET code = 'Z' WHERE id = 'abc'",
+    );
+    assert_eq!(outcome.error.map(|e| e.number), Some(8114));
+
+    // SELECT @v = @v + ... accumulates across every matching row.
+    let outcome = engine.execute(
+        &mut session,
+        "DECLARE @acc NVARCHAR(MAX) = N''; \
+         SELECT @acc = @acc + code FROM dbo.items ORDER BY id; \
+         SELECT @acc;",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(
+        outcome.result_sets[0].rows,
+        vec![vec![SqlValue::String("AB".to_owned())]]
+    );
+
+    // OFFSET / FETCH accepts 64-bit counts (e.g. Number.MAX_SAFE_INTEGER).
+    let outcome = engine.execute(
+        &mut session,
+        "SELECT id FROM dbo.items ORDER BY id OFFSET 0 ROWS FETCH NEXT 9007199254740991 ROWS ONLY",
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(outcome.result_sets[0].rows.len(), 2);
+
+    // Multiple non-fatal RAISERROR statements in one batch emit all error messages.
+    let outcome = engine.execute(
+        &mut session,
+        "RAISERROR('first', 16, 1); RAISERROR('second', 16, 1);",
+    );
+    assert_eq!(
+        outcome.error.as_ref().map(|e| e.message.as_str()),
+        Some("first")
+    );
+    assert_eq!(outcome.extra_errors.len(), 1);
+    assert_eq!(outcome.extra_errors[0].message, "second");
 }

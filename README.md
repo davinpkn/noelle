@@ -31,7 +31,7 @@ procedures, views, triggers, temp tables, and concurrent transactions in memory.
 | `INSERT`/`UPDATE`/`DELETE`/`MERGE`/`TRUNCATE` with `OUTPUT`, identity, `CHECK`/`FOREIGN KEY` constraints (including `ON DELETE`/`ON UPDATE CASCADE`), and `AFTER`/`INSTEAD OF` triggers | works |
 | Procedures, functions (single- and multi-statement), cursors, table variables, temp tables, sequences, `TRY/CATCH`, dynamic SQL | works |
 | Transactions, savepoints, lock-based `READ COMMITTED` across sessions, `SNAPSHOT`/`READ_COMMITTED_SNAPSHOT`, deadlocks (1205), `LOCK_TIMEOUT` (1222) | works (row, table, and application locks with before-image rollback) |
-| Loading a `.bak` backup directly | not yet; load an exported `.sql` schema script with `--schema` |
+| Loading a `.bak` backup directly | experimental for small, quiescent test databases; see [limits](docs/COMPATIBILITY.md#native-backups) |
 
 See [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) for the precise matrix and
 [`docs/ROADMAP.md`](docs/ROADMAP.md) for upcoming work.

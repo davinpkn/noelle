@@ -52,11 +52,9 @@ sqlcmd -S localhost -U sa -P ... -d demo -i scripts/export-schema.sql -o /tmp/sc
 emits the six sections above. The export is reproducible: regenerate it when
 the reference database changes and review the diff.
 
-## Why not parse a backup directly?
+## Native backups
 
-A `.bak` is a proprietary page-level format with recovery, allocation and
-compression details that are irrelevant to a test double. Exporting DDL once,
-with a real server, is cheaper, auditable and reproducible.
+For small test databases, see the [native restore limits](../docs/COMPATIBILITY.md#native-backups). Use an explicit script for schemas outside that subset.
 
 ## Example schema
 

@@ -29,9 +29,19 @@ pub(crate) fn parse_statement_text(sql: &str, line: u32) -> Result<ir::Statement
     let normalized = if let Some(rest) = strip_create_index_clustering(sql) {
         format!("CREATE {}INDEX{}", rest.0, rest.1)
     } else {
-        sql.to_owned()
+        let upper = sql.to_ascii_uppercase();
+        if upper.contains("CLUSTERED") || (upper.contains("CREATE") && upper.contains("INDEX")) {
+            strip_inline_table_clauses(sql)
+        } else {
+            sql.to_owned()
+        }
     };
     let normalized = rewrite_empty_in(&normalized);
+    let normalized = if normalized.contains("+=") {
+        rewrite_select_compound_assign(&normalized)
+    } else {
+        normalized
+    };
     match parse_statements(&normalized, line) {
         Ok(statement) => Ok(statement),
         Err(error) => {
@@ -74,6 +84,152 @@ fn strip_create_index_clustering(sql: &str) -> Option<(&'static str, &str)> {
     None
 }
 
+/// Strips `CLUSTERED` / `NONCLUSTERED` after `PRIMARY KEY` or `UNIQUE` and
+/// inline column-level `INDEX <name>` clauses inside `CREATE TABLE`, which
+/// `sqlparser` does not accept.
+fn strip_inline_table_clauses(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    let mut in_single = false;
+    let mut depth = 0_usize;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'\'' {
+            in_single = !in_single;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if !in_single {
+            if ch == b'(' {
+                depth += 1;
+            } else if ch == b')' {
+                depth = depth.saturating_sub(1);
+            } else if ch.is_ascii_alphabetic() {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &sql[start..i];
+                if (word.eq_ignore_ascii_case("CLUSTERED")
+                    || word.eq_ignore_ascii_case("NONCLUSTERED"))
+                    && let Some(prev) = out.split_whitespace().last()
+                    && (prev.eq_ignore_ascii_case("KEY") || prev.eq_ignore_ascii_case("UNIQUE"))
+                {
+                    continue;
+                }
+                // Inline column or table-level INDEX inside CREATE TABLE:
+                // - column-level: `col TYPE [NOT NULL] INDEX ix_name`
+                // - table-level:  `INDEX ix_name [UNIQUE] [CLUSTERED|NONCLUSTERED] (cols)`
+                if depth == 1 && word.eq_ignore_ascii_case("INDEX") {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let name_start = j;
+                    if j < bytes.len() {
+                        if bytes[j] == b'[' {
+                            while j < bytes.len() && bytes[j] != b']' {
+                                j += 1;
+                            }
+                            if j < bytes.len() {
+                                j += 1;
+                            }
+                        } else if bytes[j] == b'"' {
+                            j += 1;
+                            while j < bytes.len() && bytes[j] != b'"' {
+                                j += 1;
+                            }
+                            if j < bytes.len() {
+                                j += 1;
+                            }
+                        } else {
+                            while j < bytes.len()
+                                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                            {
+                                j += 1;
+                            }
+                        }
+                        let ix_name = &sql[name_start..j];
+                        let mut k = j;
+                        let mut is_unique = false;
+                        loop {
+                            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                                k += 1;
+                            }
+                            let ws = k;
+                            while k < bytes.len() && bytes[k].is_ascii_alphabetic() {
+                                k += 1;
+                            }
+                            let kw = &sql[ws..k];
+                            if kw.eq_ignore_ascii_case("UNIQUE") {
+                                is_unique = true;
+                            } else if kw.eq_ignore_ascii_case("CLUSTERED")
+                                || kw.eq_ignore_ascii_case("NONCLUSTERED")
+                            {
+                                // ignore clustering
+                            } else {
+                                k = ws;
+                                break;
+                            }
+                        }
+                        if k >= bytes.len() || bytes[k] == b',' || bytes[k] == b')' {
+                            // Column-level `INDEX ix_name`
+                            i = k;
+                            continue;
+                        }
+                        if bytes[k] == b'(' {
+                            // Table-level `INDEX ix_name [UNIQUE] [NONCLUSTERED] (cols)`
+                            if is_unique {
+                                out.push_str("CONSTRAINT ");
+                                out.push_str(ix_name);
+                                out.push_str(" UNIQUE ");
+                                i = k;
+                                continue;
+                            }
+                            // Non-unique table-level index: skip `(...)` and any trailing comma
+                            let mut paren = 0_usize;
+                            while k < bytes.len() {
+                                if bytes[k] == b'(' {
+                                    paren += 1;
+                                } else if bytes[k] == b')' {
+                                    paren = paren.saturating_sub(1);
+                                    if paren == 0 {
+                                        k += 1;
+                                        break;
+                                    }
+                                }
+                                k += 1;
+                            }
+                            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                                k += 1;
+                            }
+                            if k < bytes.len() && bytes[k] == b',' {
+                                k += 1;
+                            } else {
+                                // Remove a preceding comma if this was the last entry before `)`
+                                let trimmed_len = out.trim_end().len();
+                                if trimmed_len > 0 && out.as_bytes()[trimmed_len - 1] == b',' {
+                                    out.truncate(trimmed_len - 1);
+                                }
+                            }
+                            i = k;
+                            continue;
+                        }
+                    }
+                }
+                out.push_str(word);
+                continue;
+            }
+        }
+        let ch = sql[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// `IN ()` is emitted by clients building an empty filter list. SQL Server
 /// rejects it; treating it as `IN (NULL)` keeps the cleanup harmless.
 fn rewrite_empty_in(sql: &str) -> String {
@@ -104,6 +260,49 @@ fn rewrite_empty_in(sql: &str) -> String {
         }
         out.push(chars[index]);
         index += 1;
+    }
+    out
+}
+
+/// Rewrites T-SQL compound assignment `SELECT @var += expr` into
+/// `SELECT @var = @var + expr` outside string literals.
+fn rewrite_select_compound_assign(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut i = 0;
+    let mut in_single = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            in_single = !in_single;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if !in_single && bytes[i] == b'@' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let var = &sql[start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if var.len() > 1 && bytes.get(j..j + 2) == Some(b"+=") {
+                out.push_str(var);
+                out.push_str(" = ");
+                out.push_str(var);
+                out.push_str(" + ");
+                i = j + 2;
+                continue;
+            }
+            out.push_str(var);
+            continue;
+        }
+        let ch = sql[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -1651,17 +1850,17 @@ fn lower_alter_table(table: &ast::AlterTable, line: u32) -> Result<ir::Statement
             }
             ast::AlterTableOperation::DropColumn {
                 column_names,
+                if_exists,
                 drop_behavior,
                 ..
             } => {
                 if drop_behavior.is_some() {
                     return unsupported("ALTER TABLE DROP COLUMN CASCADE/RESTRICT", line);
                 }
-                drops.extend(
-                    column_names
-                        .iter()
-                        .map(|name| ir::AlterTableDrop::Column(name.value.clone())),
-                );
+                drops.extend(column_names.iter().map(|name| ir::AlterTableDrop::Column {
+                    name: name.value.clone(),
+                    if_exists: *if_exists,
+                }));
             }
             other => return unsupported(format!("ALTER TABLE {other}"), line),
         }
@@ -1669,6 +1868,7 @@ fn lower_alter_table(table: &ast::AlterTable, line: u32) -> Result<ir::Statement
     Ok(ir::Statement::AlterTable(ir::AlterTable {
         table: name,
         columns,
+        alter_columns: Vec::new(),
         constraints,
         defaults,
         drops,
@@ -1710,11 +1910,24 @@ fn lower_drop_function(drop: &SqlDropFunction, line: u32) -> Result<ir::Statemen
     )
 }
 
+fn is_numeric_data_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Numeric(_) => true,
+        DataType::Custom(name, _) => name
+            .0
+            .last()
+            .and_then(|part| part.as_ident())
+            .is_some_and(|ident| ident.value.eq_ignore_ascii_case("NUMERIC")),
+        _ => false,
+    }
+}
+
 fn lower_column(column: &ast::ColumnDef, line: u32) -> Result<ir::ColumnDefinition, EngineError> {
     let mut definition = ir::ColumnDefinition {
         name: column.name.value.clone(),
         declared_numeric: matches!(column.data_type, DataType::Numeric(_)),
         data_type: lower_data_type(&column.data_type, line)?,
+        is_numeric: is_numeric_data_type(&column.data_type),
         nullable: None,
         identity: None,
         default: None,

@@ -7,7 +7,7 @@ use noelle_engine::{
     BatchOutcome, Engine, EngineError, InfoMessage, OutputParameter, ProcedureArgument, Session,
 };
 use noelle_tds::login7::Login7;
-use noelle_tds::packet::{Message, MessageStream, PacketType};
+use noelle_tds::packet::{Message, MessageStream, PacketType, Status};
 use noelle_tds::prelogin::{self, PreloginRequest, TDS_VERSION_7_4};
 use noelle_tds::rpc::{self, RpcParameter, RpcRequest, RpcTarget, proc_id};
 use noelle_tds::tls::PreloginFramed;
@@ -222,6 +222,12 @@ where
     }
 
     async fn handle_message(&mut self, message: Message) -> anyhow::Result<()> {
+        if message.status.contains(Status::RESET_CONNECTION) {
+            let skip_tran = message.status.contains(Status::RESET_CONNECTION_SKIP_TRAN);
+            self.shared
+                .engine
+                .reset_session(&mut self.session, skip_tran);
+        }
         match message.packet_type {
             PacketType::SqlBatch => {
                 let sql = decode_sql_batch(&message.payload);
@@ -433,6 +439,12 @@ where
     }
 
     async fn execute_rpc(&mut self, request: RpcRequest) -> anyhow::Result<()> {
+        for (idx, parameter) in request.parameters.iter().enumerate() {
+            if let Some(error) = validate_rpc_parameter(idx + 1, parameter) {
+                return self.send_engine_error(&error).await;
+            }
+        }
+
         let is_executesql = match &request.target {
             RpcTarget::System(proc_id::SP_EXECUTESQL) => true,
             RpcTarget::Named(name) => name.eq_ignore_ascii_case("sp_executesql"),
@@ -680,6 +692,9 @@ pub fn encode_reply(outcome: &BatchOutcome, is_rpc: bool) -> Vec<u8> {
             tokens.error(&error_message(prior));
         }
         tokens.error(&error_message(error));
+        for extra in &outcome.extra_errors {
+            tokens.error(&error_message(extra));
+        }
         tokens.done_result(DoneStatus::ERROR, 0);
     } else if result_count == 0 {
         tokens.done_result(DoneStatus::COUNT, outcome.rows_affected);
@@ -863,6 +878,47 @@ fn fits_column(declared: noelle_types::SqlType, value: &noelle_types::SqlValue) 
         (SqlType::Binary { .. } | SqlType::VarBinary { .. }, SqlValue::Binary(_)) => true,
         (declared, value) => value.data_type() == Some(declared),
     }
+}
+
+fn validate_rpc_parameter(position: usize, parameter: &RpcParameter) -> Option<EngineError> {
+    use noelle_types::{MAX_LENGTH, SqlType, SqlValue};
+
+    let exceeds = match (parameter.declared, &parameter.value) {
+        (_, SqlValue::Null) => false,
+        (SqlType::VarChar { length } | SqlType::Char { length }, SqlValue::String(s))
+            if length != MAX_LENGTH =>
+        {
+            s.chars().count() > usize::from(length)
+        }
+        (SqlType::NVarChar { length } | SqlType::NChar { length }, SqlValue::String(s))
+            if length != MAX_LENGTH =>
+        {
+            s.encode_utf16().count() > usize::from(length)
+        }
+        (SqlType::VarBinary { length } | SqlType::Binary { length }, SqlValue::Binary(b))
+            if length != MAX_LENGTH =>
+        {
+            b.len() > usize::from(length)
+        }
+        _ => false,
+    };
+    if !exceeds {
+        return None;
+    }
+    Some(EngineError::new(
+        8016,
+        16,
+        1,
+        format!(
+            "The incoming tabular data stream (TDS) remote procedure call (RPC) protocol stream \
+             is incorrect. Parameter {} (\"{}\"): The supplied value is not a valid instance of \
+             data type {}. Check the source data for invalid values.",
+            position,
+            parameter.name,
+            parameter.declared.base_name()
+        ),
+        1,
+    ))
 }
 
 fn truncate(text: &str, max: usize) -> String {

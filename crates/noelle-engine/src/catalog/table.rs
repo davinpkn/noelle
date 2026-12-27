@@ -18,6 +18,9 @@ pub struct TableColumn {
     /// NUMERIC shares DECIMAL's representation but retains its catalog name.
     pub declared_numeric: bool,
     pub data_type: SqlType,
+    /// `true` when declared `NUMERIC` (system_type_id 108) rather than
+    /// `DECIMAL` (system_type_id 106).
+    pub is_numeric: bool,
     pub nullable: bool,
     pub identity: Option<Identity>,
     /// The `DEFAULT` expression, unevaluated until a row omits the column.
@@ -34,6 +37,7 @@ impl TableColumn {
             name: name.into(),
             declared_numeric: false,
             data_type,
+            is_numeric: false,
             nullable,
             identity: None,
             default: None,
@@ -75,6 +79,7 @@ impl TableColumn {
 pub struct KeyConstraint {
     pub name: Option<String>,
     pub columns: Vec<String>,
+    pub clustered: bool,
 }
 
 impl KeyConstraint {
@@ -88,7 +93,14 @@ impl KeyConstraint {
         Self {
             name: Some(name.into()),
             columns: columns.into_iter().map(Into::into).collect(),
+            clustered: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_clustered(mut self, clustered: bool) -> Self {
+        self.clustered = clustered;
+        self
     }
 }
 
@@ -165,6 +177,8 @@ pub struct Table {
     pub foreign_keys: Vec<ForeignKey>,
     pub checks: Vec<CheckConstraint>,
     pub indexes: Vec<Index>,
+    /// Whether Change Data Capture (`sys.sp_cdc_enable_table`) is enabled on this table.
+    pub is_tracked_by_cdc: bool,
     /// Constraints disabled with `ALTER TABLE … NOCHECK CONSTRAINT`, by name.
     /// The `ALL` form expands to every constraint that exists at that moment,
     /// so a constraint added later starts enabled.
@@ -203,6 +217,7 @@ impl Table {
             foreign_keys: self.foreign_keys.clone(),
             checks: self.checks.clone(),
             indexes: self.indexes.clone(),
+            is_tracked_by_cdc: self.is_tracked_by_cdc,
             disabled_constraints: self.disabled_constraints.clone(),
             identity_next: self.identity_next.clone(),
             identity_used: self.identity_used,
@@ -229,6 +244,7 @@ impl Table {
             foreign_keys: Vec::new(),
             checks: Vec::new(),
             indexes: Vec::new(),
+            is_tracked_by_cdc: false,
             disabled_constraints: BTreeSet::new(),
             identity_next: BTreeMap::new(),
             identity_used: false,
