@@ -30,6 +30,8 @@ pub fn source(database: &Database, name: &str) -> Option<Table> {
         "sys.default_constraints" => Some(default_constraints(database)),
         "sys.foreign_keys" => Some(foreign_keys(database)),
         "sys.foreign_key_columns" => Some(foreign_key_columns(database)),
+        "sys.key_constraints" => Some(key_constraints(database)),
+        "sys.triggers" => Some(triggers(database)),
         "sys.schemas" => Some(schemas()),
         "sys.extended_properties" => Some(extended_properties()),
         "sys.columns" => Some(columns(database)),
@@ -544,6 +546,91 @@ fn foreign_keys(database: &Database) -> Table {
     table
 }
 
+fn triggers(database: &Database) -> Table {
+    let mut table = Table::new(
+        "sys",
+        "triggers",
+        vec![
+            TableColumn::not_null("name", sysname()),
+            TableColumn::not_null("object_id", SqlType::Int),
+            TableColumn::not_null("parent_class", SqlType::TinyInt),
+            TableColumn::not_null("parent_class_desc", SqlType::NVarChar { length: 60 }),
+            TableColumn::not_null("parent_id", SqlType::Int),
+            TableColumn::not_null("type", SqlType::Char { length: 2 }),
+            TableColumn::not_null("type_desc", SqlType::NVarChar { length: 60 }),
+            TableColumn::not_null("is_disabled", SqlType::Bit),
+            TableColumn::not_null("is_instead_of_trigger", SqlType::Bit),
+        ],
+    );
+    let mut next = 400_000_i32;
+    for trigger in database.triggers.values() {
+        next = next.saturating_add(1);
+        let parent_id = object_id_of(database, &trigger.table).unwrap_or(0);
+        table.push_row(vec![
+            SqlValue::String(trigger.name.clone()),
+            SqlValue::Int(next),
+            SqlValue::TinyInt(1),
+            SqlValue::String("OBJECT_OR_COLUMN".to_owned()),
+            SqlValue::Int(parent_id),
+            SqlValue::String("TR".to_owned()),
+            SqlValue::String("SQL_TRIGGER".to_owned()),
+            SqlValue::Bit(trigger.disabled),
+            SqlValue::Bit(trigger.timing == crate::ir::TriggerTiming::InsteadOf),
+        ]);
+    }
+    table
+}
+
+fn key_constraints(database: &Database) -> Table {
+    let mut table = Table::new(
+        "sys",
+        "key_constraints",
+        vec![
+            TableColumn::not_null("name", sysname()),
+            TableColumn::not_null("object_id", SqlType::Int),
+            TableColumn::not_null("parent_object_id", SqlType::Int),
+            TableColumn::not_null("type", SqlType::Char { length: 2 }),
+            TableColumn::not_null("type_desc", SqlType::NVarChar { length: 60 }),
+            TableColumn::not_null("unique_index_id", SqlType::Int),
+        ],
+    );
+    let mut next = 500_000_i32;
+    for (position, table_source) in database.tables().enumerate() {
+        let parent_id = i32::try_from(position + 1).unwrap_or(i32::MAX);
+        if let Some(pk) = &table_source.primary_key {
+            next = next.saturating_add(1);
+            table.push_row(vec![
+                SqlValue::String(
+                    pk.name
+                        .clone()
+                        .unwrap_or_else(|| format!("PK_{}", table_source.name)),
+                ),
+                SqlValue::Int(next),
+                SqlValue::Int(parent_id),
+                SqlValue::String("PK".to_owned()),
+                SqlValue::String("PRIMARY_KEY_CONSTRAINT".to_owned()),
+                SqlValue::Int(1),
+            ]);
+        }
+        for (idx, uq) in table_source.uniques.iter().enumerate() {
+            next = next.saturating_add(1);
+            table.push_row(vec![
+                SqlValue::String(
+                    uq.name
+                        .clone()
+                        .unwrap_or_else(|| format!("UQ_{}_{}", table_source.name, idx + 1)),
+                ),
+                SqlValue::Int(next),
+                SqlValue::Int(parent_id),
+                SqlValue::String("UQ".to_owned()),
+                SqlValue::String("UNIQUE_CONSTRAINT".to_owned()),
+                SqlValue::Int(i32::try_from(idx + 2).unwrap_or(i32::MAX)),
+            ]);
+        }
+    }
+    table
+}
+
 fn foreign_key_columns(database: &Database) -> Table {
     let mut table = Table::new(
         "sys",
@@ -688,6 +775,7 @@ fn tables(database: &Database) -> Table {
             TableColumn::not_null("schema_id", SqlType::Int),
             TableColumn::not_null("type", SqlType::Char { length: 2 }),
             TableColumn::not_null("type_desc", SqlType::NVarChar { length: 60 }),
+            TableColumn::not_null("is_tracked_by_cdc", SqlType::Bit),
         ],
     );
     for (index, table_source) in database.tables().enumerate() {
@@ -698,6 +786,7 @@ fn tables(database: &Database) -> Table {
             SqlValue::Int(1),
             SqlValue::String("U ".to_owned()),
             SqlValue::String("USER_TABLE".to_owned()),
+            SqlValue::Bit(table_source.is_tracked_by_cdc),
         ]);
     }
     table
@@ -731,12 +820,18 @@ fn columns(database: &Database) -> Table {
         let object_id = i32::try_from(index + 1).unwrap_or(i32::MAX);
         for (position, column) in table_source.columns.iter().enumerate() {
             let shape = TypeShape::of(column.data_type);
+            let type_id =
+                if column.is_numeric && matches!(column.data_type, SqlType::Decimal { .. }) {
+                    108
+                } else {
+                    shape.system_type_id
+                };
             table.push_row(vec![
                 SqlValue::Int(object_id),
                 SqlValue::String(column.name.clone()),
                 SqlValue::Int(i32::try_from(position + 1).unwrap_or(i32::MAX)),
-                SqlValue::TinyInt(shape.system_type_id),
-                SqlValue::Int(shape.system_type_id.into()),
+                SqlValue::TinyInt(type_id),
+                SqlValue::Int(type_id.into()),
                 SqlValue::SmallInt(shape.max_length),
                 SqlValue::TinyInt(shape.precision),
                 SqlValue::TinyInt(shape.scale),
@@ -834,16 +929,27 @@ fn types(database: &Database) -> Table {
     let mut names = std::collections::BTreeSet::new();
     for table_source in database.tables() {
         for column in &table_source.columns {
-            names.insert(column.data_type.base_name());
+            let type_name =
+                if column.is_numeric && matches!(column.data_type, SqlType::Decimal { .. }) {
+                    "numeric"
+                } else {
+                    column.data_type.base_name()
+                };
+            names.insert(type_name);
         }
     }
     for name in names {
         let data_type = sample_type(name);
         let shape = TypeShape::of(data_type);
+        let type_id = if name == "numeric" {
+            108
+        } else {
+            shape.system_type_id
+        };
         table.push_row(vec![
             SqlValue::String(name.to_owned()),
-            SqlValue::TinyInt(shape.system_type_id),
-            SqlValue::Int(i32::from(shape.system_type_id)),
+            SqlValue::TinyInt(type_id),
+            SqlValue::Int(i32::from(type_id)),
             SqlValue::SmallInt(shape.max_length),
             SqlValue::TinyInt(shape.precision),
             SqlValue::TinyInt(shape.scale),
@@ -928,8 +1034,15 @@ fn indexes(database: &Database) -> Table {
                     primary,
                 )),
                 SqlValue::Int(index_id),
-                SqlValue::TinyInt(2),
-                SqlValue::String("NONCLUSTERED".to_owned()),
+                SqlValue::TinyInt(if constraint.clustered { 1 } else { 2 }),
+                SqlValue::String(
+                    if constraint.clustered {
+                        "CLUSTERED"
+                    } else {
+                        "NONCLUSTERED"
+                    }
+                    .to_owned(),
+                ),
                 SqlValue::Bit(true),
                 SqlValue::Bit(primary),
                 SqlValue::Bit(!primary),
@@ -1063,7 +1176,7 @@ fn sample_type(name: &str) -> SqlType {
         "int" => SqlType::Int,
         "bigint" => SqlType::BigInt,
         "bit" => SqlType::Bit,
-        "decimal" => SqlType::DEFAULT_DECIMAL,
+        "decimal" | "numeric" => SqlType::DEFAULT_DECIMAL,
         "money" => SqlType::Money,
         "smallmoney" => SqlType::SmallMoney,
         "real" => SqlType::Real,
@@ -1146,11 +1259,13 @@ fn information_schema_columns(database: &Database) -> Table {
                 SqlValue::String(column.name.clone()),
                 SqlValue::Int(i32::try_from(position + 1).unwrap_or(i32::MAX)),
                 column.default.as_ref().map_or(SqlValue::Null, |default| {
-                    SqlValue::String(default.display_name())
+                    SqlValue::String(format_default_definition(default))
                 }),
                 SqlValue::String(if column.nullable { "YES" } else { "NO" }.to_owned()),
                 SqlValue::String(
-                    if column.declared_numeric {
+                    if (column.declared_numeric || column.is_numeric)
+                        && matches!(column.data_type, SqlType::Decimal { .. })
+                    {
                         "numeric"
                     } else {
                         column.data_type.base_name()
@@ -1168,6 +1283,28 @@ fn information_schema_columns(database: &Database) -> Table {
         }
     }
     table
+}
+
+/// Formats a column `DEFAULT` expression the way SQL Server stores it in
+/// `INFORMATION_SCHEMA.COLUMNS.COLUMN_DEFAULT` and `sys.default_constraints`.
+fn format_default_definition(expr: &crate::ir::Expr) -> String {
+    match expr {
+        crate::ir::Expr::Literal(SqlValue::String(s)) => {
+            format!("('{}')", s.replace('\'', "''"))
+        }
+        crate::ir::Expr::Literal(
+            v @ (SqlValue::TinyInt(_)
+            | SqlValue::SmallInt(_)
+            | SqlValue::Int(_)
+            | SqlValue::BigInt(_)
+            | SqlValue::Decimal(_)
+            | SqlValue::Money(_)
+            | SqlValue::Real(_)
+            | SqlValue::Float(_)
+            | SqlValue::Bit(_)),
+        ) => format!("(({}))", v.to_display_string()),
+        _ => format!("({})", expr.display_name()),
+    }
 }
 
 /// The `sys.columns`/`INFORMATION_SCHEMA.COLUMNS` shape of one declared type.

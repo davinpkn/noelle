@@ -632,6 +632,7 @@ dependencies = [
  "sqlparser",
  "tracing",
  "uuid",
+ "xpress-huffman",
 ]
 
 [[package]]
@@ -1753,6 +1754,12 @@ dependencies = [
  "thiserror",
  "time",
 ]
+
+[[package]]
+name = "xpress-huffman"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ca9e40826ae2b2be66854381e4f5d4745aed3c295d7977ccfe8f405bc992b8f"
 
 [[package]]
 name = "yasna"

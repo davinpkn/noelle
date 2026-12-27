@@ -60,7 +60,7 @@ the first suites), **no** (out of scope).
 | `FOR JSON PATH` | now | `INCLUDE_NULL_VALUES`, `WITHOUT_ARRAY_WRAPPER` and `ROOT`; `AUTO` serialises the same flat rows |
 | `FOR XML PATH`, `.nodes('/path')` and `.value(path, type)` | now | `PATH('')` concatenates rows; `PATH` ignores `ELEMENTS`, as SQL Server does; `ROOT`, `TYPE`, `BINARY BASE64`, `RAW`, `AUTO` and `EXPLICIT` report 51000. `value()` accepts `.`, child names (`c[1]`, `name`), `text()` and `(path/text())[1]`; `.query('.')` is the node itself |
 | `MERGE [TOP (n)] [INTO] <target> USING <source> ON <cond>` | now | `WHEN MATCHED` (`UPDATE`/`DELETE`), `WHEN NOT MATCHED [BY TARGET]` (`INSERT`), `WHEN NOT MATCHED BY SOURCE` (`UPDATE`/`DELETE`), `WITH` CTEs, `OUTPUT $action, inserted.*, deleted.* [INTO …]`, constraints, identity, triggers, rollback, and Msg 8672 when a target row is matched more than once for update/delete |
-| `BACKUP DATABASE … TO DISK`, `RESTORE FILELISTONLY FROM DISK`, `RESTORE DATABASE … FROM DISK`, `DROP DATABASE`, `ALTER DATABASE … SET SINGLE_USER / ALLOW_SNAPSHOT_ISOLATION / READ_COMMITTED_SNAPSHOT` | now | `BACKUP` stores an in-memory catalog snapshot keyed by path; `RESTORE` clones an in-memory snapshot or loads a `.sql` script (or companion `.sql` beside a `.bak`) from disk (`MOVE` clauses are accepted and ignored; raw binary `.bak` without a companion `.sql` reports 51000); `ALLOW_SNAPSHOT_ISOLATION` and `READ_COMMITTED_SNAPSHOT` toggle row-versioned snapshot reads |
+| `BACKUP DATABASE … TO DISK`, `RESTORE FILELISTONLY FROM DISK`, `RESTORE DATABASE … FROM DISK`, `DROP DATABASE`, `ALTER DATABASE … SET SINGLE_USER / ALLOW_SNAPSHOT_ISOLATION / READ_COMMITTED_SNAPSHOT` | now | `BACKUP` stores an in-memory catalog snapshot keyed by path; `RESTORE` clones an in-memory snapshot or loads a `.sql` script (or companion `.sql` when the `.bak` is absent) from disk (see [native backups](#native-backups)); `ALLOW_SNAPSHOT_ISOLATION` and `READ_COMMITTED_SNAPSHOT` toggle row-versioned snapshot reads |
 | `EXEC sp_configure`, `RECONFIGURE` | now | accepted and ignored |
 | `KILL <spid>` | now | ends the target session's `WAITFOR` and releases its transaction locks |
 | `UPDATE STATISTICS` | now | accepted and ignored: there is no optimiser |
@@ -290,3 +290,9 @@ and the TDS version stay `16.0.1000.6`.
 27. A `CASE` expression in a `CHECK` or default is stored verbatim and
     validated on first use, not at DDL time; a check whose expression names a
     missing column fails with 207 when a row is written.
+
+## Native backups
+
+Experimental support for single-family XPRESS-Huffman `MSSQLBAK` v2 full backups with one data file and one log file. The input and expanded data are each limited to 256 MiB. `RESTORE FILELISTONLY` compares the two file inventories. `RESTORE DATABASE` validates logical names in `MOVE`, ignores physical destinations and requires `REPLACE` for an existing database. An existing binary file takes precedence over a companion script.
+
+Use only disposable, quiescent test databases. Supported structures include checksummed row-store pages, LOB chains (`TEXT_MIX_PAGE` / `TEXT_TREE_PAGE`), single-partition `dbo` tables across common scalar types, identities (`tinyint`/`smallint`/`int`/`bigint`/`numeric`), primary keys, unique constraints, secondary indexes (with `INCLUDE`), foreign keys, `DEFAULT` and `CHECK` constraints, views, stored procedures and scalar functions (including `WITH ENCRYPTION` definitions decoded using the boot page's `dbi_familyGUID`), and triggers (preserving disabled state). Unsupported layouts detected during staging return 51000. There is no transaction log replay or full media verification. Do not use this for recovery.

@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 pub mod activity;
+mod backup;
 pub mod catalog;
 pub mod datetime;
 pub mod error;

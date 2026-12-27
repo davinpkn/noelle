@@ -355,14 +355,17 @@ fn write_money(buf: &mut Vec<u8>, value: i64) {
 }
 
 fn write_datetime(buf: &mut Vec<u8>, value: NaiveDateTime) {
-    let days = value
+    let mut days = value
         .date()
         .signed_duration_since(datetime_epoch())
         .num_days();
     let seconds = i64::from(value.num_seconds_from_midnight());
-    let ticks = (seconds * 300)
-        + i64::from(value.and_utc().timestamp_subsec_millis()) * 300 / 1000
-        + i64::from(value.nanosecond() % 1_000_000) * 300 / 1_000_000_000;
+    let mut ticks =
+        (seconds * 300) + (i64::from(value.nanosecond()) * 300 + 500_000_000) / 1_000_000_000;
+    if ticks >= 300 * 86_400 {
+        days += 1;
+        ticks -= 300 * 86_400;
+    }
     buf.extend_from_slice(&i32::try_from(days).unwrap_or(0).to_le_bytes());
     buf.extend_from_slice(&u32::try_from(ticks).unwrap_or(0).to_le_bytes());
 }
@@ -1420,6 +1423,41 @@ mod tests {
         assert_eq!(
             decoded,
             SqlValue::Time(NaiveTime::from_hms_opt(13, 45, 0).unwrap())
+        );
+    }
+
+    #[test]
+    fn datetime_rounds_to_nearest_tick_and_rolls_over_midnight() {
+        // 3 ms is 0.9 ticks -> rounds to 1 tick (3.333 ms -> 3 ms on decode).
+        let dt = NaiveDate::from_ymd_opt(2026, 6, 15)
+            .unwrap()
+            .and_hms_milli_opt(12, 0, 0, 3)
+            .unwrap();
+        let mut buf = Vec::new();
+        write_type_info(&mut buf, SqlType::DateTime, true);
+        write_value(&mut buf, SqlType::DateTime, true, &SqlValue::DateTime(dt));
+        let mut reader = Reader::new(&buf);
+        let (_, decoded) = read_typed_value(&mut reader).unwrap();
+        assert_eq!(decoded, SqlValue::DateTime(dt));
+
+        // 23:59:59.999 rounds up to next day 00:00:00.000.
+        let eod = NaiveDate::from_ymd_opt(2026, 6, 15)
+            .unwrap()
+            .and_hms_milli_opt(23, 59, 59, 999)
+            .unwrap();
+        let mut buf = Vec::new();
+        write_type_info(&mut buf, SqlType::DateTime, true);
+        write_value(&mut buf, SqlType::DateTime, true, &SqlValue::DateTime(eod));
+        let mut reader = Reader::new(&buf);
+        let (_, decoded) = read_typed_value(&mut reader).unwrap();
+        assert_eq!(
+            decoded,
+            SqlValue::DateTime(
+                NaiveDate::from_ymd_opt(2026, 6, 16)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+            )
         );
     }
 

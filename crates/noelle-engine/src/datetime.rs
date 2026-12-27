@@ -385,8 +385,8 @@ pub fn format_with_style(value: &SqlValue, style: i32) -> Option<String> {
         // Time with milliseconds.
         14 | 114 => timestamp.format("%H:%M:%S%.3f").to_string(),
         // Date only.
-        23 => timestamp.format("%Y-%m-%d").to_string(),
         12 => timestamp.format("%y%m%d").to_string(),
+        23 => timestamp.format("%Y-%m-%d").to_string(),
         112 => timestamp.format("%Y%m%d").to_string(),
         103 => timestamp.format("%d/%m/%Y").to_string(),
         101 => timestamp.format("%m/%d/%Y").to_string(),
@@ -397,7 +397,12 @@ pub fn format_with_style(value: &SqlValue, style: i32) -> Option<String> {
         126 if timestamp.nanosecond() == 0 => timestamp.format("%Y-%m-%dT%H:%M:%S").to_string(),
         126 => timestamp.format("%Y-%m-%dT%H:%M:%S%.3f").to_string(),
         1 => timestamp.format("%m/%d/%y").to_string(),
+        2 => timestamp.format("%y.%m.%d").to_string(),
+        3 => timestamp.format("%d/%m/%y").to_string(),
+        4 => timestamp.format("%d.%m.%y").to_string(),
+        5 => timestamp.format("%d-%m-%y").to_string(),
         10 | 110 => timestamp.format("%m-%d-%Y").to_string(),
+        11 => timestamp.format("%y/%m/%d").to_string(),
         111 => timestamp.format("%Y/%m/%d").to_string(),
         102 => timestamp.format("%Y.%m.%d").to_string(),
         105 => timestamp.format("%d-%m-%Y").to_string(),
@@ -417,6 +422,16 @@ mod tests {
         NaiveDate::from_ymd_opt(year, month, day)
             .and_then(|date| date.and_hms_opt(hour, minute, 0))
             .expect("a valid timestamp")
+    }
+
+    #[test]
+    fn format_with_style_supports_yymmdd_style_12() {
+        let dt = noelle_types::SqlValue::DateTime(at(2025, 11, 15, 0, 0));
+        assert_eq!(super::format_with_style(&dt, 12).as_deref(), Some("251115"));
+        assert_eq!(
+            super::format_with_style(&dt, 112).as_deref(),
+            Some("20251115")
+        );
     }
 
     #[test]

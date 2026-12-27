@@ -158,11 +158,12 @@ pub enum Statement {
         path: String,
     },
     /// `RESTORE DATABASE <name> FROM DISK = '<path>'`: clones the snapshot a
-    /// `BACKUP DATABASE` kept, or loads a `.sql` script (or companion `.sql`
-    /// beside a `.bak`) from disk.
+    /// `BACKUP DATABASE` kept, reads native media, or loads a script.
     RestoreDatabase {
         database: String,
         path: String,
+        replace: bool,
+        moves: Vec<(String, String)>,
     },
     /// `RESTORE FILELISTONLY FROM DISK = '<path>'`: reports logical data and
     /// log file names for an in-memory backup or disk backup path.
@@ -686,6 +687,8 @@ pub struct AlterTable {
     pub table: String,
     /// Columns added by `ALTER TABLE … ADD <column definition>`.
     pub columns: Vec<ColumnDefinition>,
+    /// Columns modified by `ALTER TABLE … ALTER COLUMN <name> <type> [NULL|NOT NULL]`.
+    pub alter_columns: Vec<AlterColumn>,
     pub constraints: Vec<TableConstraint>,
     /// `ALTER TABLE … ADD CONSTRAINT <name> DEFAULT <value> FOR <column>`.
     pub defaults: Vec<DefaultConstraint>,
@@ -694,6 +697,13 @@ pub struct AlterTable {
     /// Whether newly added constraints should validate existing rows (`true` by
     /// default and for `WITH CHECK`; `false` for `WITH NOCHECK`).
     pub with_check: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterColumn {
+    pub name: String,
+    pub data_type: SqlType,
+    pub nullable: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -706,7 +716,7 @@ pub struct DefaultConstraint {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AlterTableDrop {
     Constraint(String),
-    Column(String),
+    Column { name: String, if_exists: bool },
 }
 
 /// `CREATE [OR ALTER] VIEW <name> [(columns)] AS <query>`.
@@ -813,6 +823,8 @@ pub struct ColumnDefinition {
     pub name: String,
     pub declared_numeric: bool,
     pub data_type: SqlType,
+    /// `true` when the column was declared as `NUMERIC` rather than `DECIMAL`.
+    pub is_numeric: bool,
     /// `None` when SQL Server would apply its default (nullable).
     pub nullable: Option<bool>,
     pub identity: Option<Identity>,

@@ -15,6 +15,7 @@ mod procedural;
 mod sequence;
 mod spatial;
 mod sqlparser_adapter;
+pub(crate) use sqlparser_adapter::parse_expression_text;
 mod text;
 
 use crate::error::EngineError;

@@ -973,8 +973,35 @@ impl Parser<'_> {
                 self.line(),
             ));
         };
-        self.skip_to_statement_end();
-        Ok(ir::Statement::RestoreDatabase { database, path })
+        let mut replace = false;
+        let mut moves = Vec::new();
+        if self.eat_word("WITH") {
+            loop {
+                if self.eat_word("REPLACE") && !replace {
+                    replace = true;
+                } else if self.eat_word("MOVE") {
+                    let logical = self.take_string_literal().ok_or_else(|| {
+                        EngineError::syntax("MOVE requires a logical name", self.line())
+                    })?;
+                    self.expect_word("TO")?;
+                    let destination = self.take_string_literal().ok_or_else(|| {
+                        EngineError::syntax("MOVE requires a destination", self.line())
+                    })?;
+                    moves.push((logical, destination));
+                } else {
+                    return Err(EngineError::unsupported("RESTORE option", self.line()));
+                }
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+        }
+        Ok(ir::Statement::RestoreDatabase {
+            database,
+            path,
+            replace,
+            moves,
+        })
     }
 
     fn take_string_literal(&mut self) -> Option<String> {
@@ -1762,9 +1789,31 @@ impl Parser<'_> {
         if let Some(statement) = self.try_parse_alter_table_trigger(start, line)? {
             return Ok(statement);
         }
+        // `ALTER TABLE <t> ALTER COLUMN <col> <type> [NULL | NOT NULL]`.
+        if let Some(statement) = self.try_parse_alter_table_alter_column(start, line)? {
+            return Ok(statement);
+        }
+        // `ALTER TABLE <t> DROP COLUMN [IF EXISTS] col1, col2, …`.
+        if let Some(statement) = self.try_parse_alter_table_drop_column(start, line)? {
+            return Ok(statement);
+        }
         // `sqlparser` does not read `ALTER TABLE … WITH CHECK ADD CONSTRAINT`,
         // which migrations use; the trusted prefix carries no meaning here.
         if let Some(statement) = self.try_parse_alter_table_with_check(start, line)? {
+            return Ok(statement);
+        }
+        // `sqlparser` does not accept SQL Server's trailing `WITH VALUES` on
+        // `ALTER TABLE … ADD <col> … DEFAULT (…) WITH VALUES`; strip it when
+        // present (`ddl::add_columns` already backfills existing rows from the
+        // column's default).
+        let end = self.statement_end(start);
+        if end >= start + 2
+            && self.tokens[end - 2].is_word("WITH")
+            && self.tokens[end - 1].is_word("VALUES")
+        {
+            let statement =
+                sqlparser_adapter::parse_statement_text(self.slice(start, end - 2), line)?;
+            self.pos = end;
             return Ok(statement);
         }
         // Every other `ALTER TABLE` is ordinary SQL: the adapter lowers it, and
@@ -1934,6 +1983,7 @@ impl Parser<'_> {
         Ok(Some(ir::Statement::AlterTable(ir::AlterTable {
             table,
             columns: Vec::new(),
+            alter_columns: Vec::new(),
             constraints: Vec::new(),
             defaults: vec![ir::DefaultConstraint {
                 name,
@@ -1941,6 +1991,105 @@ impl Parser<'_> {
                 value,
             }],
             drops: Vec::new(),
+            with_check: true,
+        })))
+    }
+
+    /// Reads `ALTER TABLE <t> ALTER COLUMN <col> <type> [NULL | NOT NULL]`.
+    fn try_parse_alter_table_alter_column(
+        &mut self,
+        start: usize,
+        line: u32,
+    ) -> Result<Option<ir::Statement>, EngineError> {
+        let saved = self.pos;
+        self.pos = start;
+        self.expect_word("ALTER")?;
+        if !self.eat_word("TABLE") {
+            self.pos = saved;
+            return Ok(None);
+        }
+        let table = self.parse_object_name()?;
+        if !self.eat_word("ALTER") || !self.eat_word("COLUMN") {
+            self.pos = saved;
+            return Ok(None);
+        }
+        let column = self.parse_object_name()?;
+        let end = self.statement_end(start);
+        // Strip optional trailing `NOT NULL` / `NULL` (and `COLLATE <name>` if present).
+        let mut type_end = end;
+        let nullable = if type_end >= self.pos + 2
+            && self.tokens[type_end - 2].is_word("NOT")
+            && self.tokens[type_end - 1].is_word("NULL")
+        {
+            type_end -= 2;
+            Some(false)
+        } else if type_end > self.pos && self.tokens[type_end - 1].is_word("NULL") {
+            type_end -= 1;
+            Some(true)
+        } else {
+            None
+        };
+        if type_end >= self.pos + 2 && self.tokens[type_end - 2].is_word("COLLATE") {
+            type_end -= 2;
+        }
+        let data_type =
+            sqlparser_adapter::parse_data_type_text(self.slice(self.pos, type_end), line)?;
+        self.pos = end;
+        Ok(Some(ir::Statement::AlterTable(ir::AlterTable {
+            table,
+            columns: Vec::new(),
+            alter_columns: vec![ir::AlterColumn {
+                name: column,
+                data_type,
+                nullable,
+            }],
+            constraints: Vec::new(),
+            defaults: Vec::new(),
+            drops: Vec::new(),
+            with_check: true,
+        })))
+    }
+
+    /// Reads `ALTER TABLE <t> DROP COLUMN [IF EXISTS] col1 [, col2, …]`.
+    fn try_parse_alter_table_drop_column(
+        &mut self,
+        start: usize,
+        _line: u32,
+    ) -> Result<Option<ir::Statement>, EngineError> {
+        let saved = self.pos;
+        self.pos = start;
+        self.expect_word("ALTER")?;
+        if !self.eat_word("TABLE") {
+            self.pos = saved;
+            return Ok(None);
+        }
+        let table = self.parse_object_name()?;
+        if !self.eat_word("DROP") || !self.eat_word("COLUMN") {
+            self.pos = saved;
+            return Ok(None);
+        }
+        let if_exists = self.eat_word("IF") && self.eat_word("EXISTS");
+        let end = self.statement_end(start);
+        let mut drops = Vec::new();
+        while self.pos < end {
+            let name = self.parse_object_name()?;
+            drops.push(ir::AlterTableDrop::Column { name, if_exists });
+            if !self.eat_symbol(",") {
+                break;
+            }
+        }
+        if drops.is_empty() || self.pos < end {
+            self.pos = saved;
+            return Ok(None);
+        }
+        self.pos = end;
+        Ok(Some(ir::Statement::AlterTable(ir::AlterTable {
+            table,
+            columns: Vec::new(),
+            alter_columns: Vec::new(),
+            constraints: Vec::new(),
+            defaults: Vec::new(),
+            drops,
             with_check: true,
         })))
     }
@@ -1961,19 +2110,17 @@ impl Parser<'_> {
         let parameters = self.parse_parameters(self.pos, parameters_end)?;
         self.pos = body_start + 1;
 
-        let body = if self.current_is_word("BEGIN") {
+        let mut body = if self.current_is_word("BEGIN") {
             self.pos += 1;
             let body = self.parse_statements_until(&["END"])?;
             self.expect_word("END")?;
+            while self.eat_symbol(";") {}
             body
         } else {
             self.parse_statements_until(&[])?
         };
         if !self.at_end() {
-            return Err(EngineError::syntax(
-                "CREATE PROCEDURE must be the only statement in a batch",
-                line,
-            ));
+            body.extend(self.parse_statements_until(&[])?);
         }
         if body.is_empty() {
             return Err(EngineError::syntax(
@@ -2562,16 +2709,32 @@ impl Parser<'_> {
         if let Some((pagination_start, offset, fetch)) = self.read_pagination(start, end)? {
             let text = self.query_text(start, pagination_start);
             let statement = sqlparser_adapter::parse_statement_text(&text, line)?;
-            let ir::Statement::Select(mut query) = statement else {
-                return Err(EngineError::unsupported(
-                    "OFFSET on a statement that is not a query",
-                    line,
-                ));
+            let statement = match statement {
+                ir::Statement::Select(mut query) => {
+                    query.offset = Some(offset);
+                    query.fetch = fetch;
+                    ir::Statement::Select(query)
+                }
+                ir::Statement::Insert(mut insert) => {
+                    let ir::InsertSource::Query(query) = &mut insert.source else {
+                        return Err(EngineError::unsupported(
+                            "OFFSET on a statement that is not a query",
+                            line,
+                        ));
+                    };
+                    query.offset = Some(offset);
+                    query.fetch = fetch;
+                    ir::Statement::Insert(insert)
+                }
+                _ => {
+                    return Err(EngineError::unsupported(
+                        "OFFSET on a statement that is not a query",
+                        line,
+                    ));
+                }
             };
-            query.offset = Some(offset);
-            query.fetch = fetch;
             self.pos = raw_end;
-            return Ok(ir::Statement::Select(query));
+            return Ok(statement);
         }
         let text = if self.tokens[start].is_word("DELETE") {
             self.delete_text(start + 1, end)
@@ -3639,7 +3802,7 @@ impl Parser<'_> {
                                 // ONLY` paginates the query; elsewhere FETCH
                                 // is the cursor statement and starts a new one.
                                 && !(word == "FETCH"
-                                    && matches!(first.as_str(), "SELECT" | "WITH")
+                                    && matches!(first.as_str(), "SELECT" | "WITH" | "INSERT")
                                     && self.tokens[start..index]
                                         .iter()
                                         .any(|token| token.is_word("OFFSET")))
@@ -3694,6 +3857,14 @@ impl Parser<'_> {
             .rev()
             .find_map(|token| token.word().map(str::to_uppercase));
         match word {
+            "ALTER" => self
+                .tokens
+                .get(index + 1)
+                .is_some_and(|token| token.is_word("COLUMN")),
+            "IF" => self
+                .tokens
+                .get(index + 1)
+                .is_some_and(|token| token.is_word("EXISTS")),
             "SET" => matches!(previous.as_deref(), Some("DELETE" | "UPDATE")),
             "UPDATE" | "DELETE" => previous.as_deref() == Some("ON"),
             _ => false,

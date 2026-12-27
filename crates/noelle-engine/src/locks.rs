@@ -344,6 +344,16 @@ impl LockManager {
         Ok(())
     }
 
+    pub(crate) fn database_busy(&self, database: &str) -> bool {
+        let prefix = format!("{database}.");
+        self.state().grants.keys().any(|key| match key {
+            Resource::Table(t) | Resource::Schema(t) | Resource::Row(t, _) => {
+                t.starts_with(&prefix)
+            }
+            Resource::App(_) => false,
+        })
+    }
+
     /// Whether another session holds any lock in `table`. Readers skip their
     /// row checks when it does not.
     pub(crate) fn foreign_locks_in(&self, session: u64, table: &str) -> bool {

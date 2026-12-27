@@ -147,19 +147,17 @@ impl Relation {
         Self::table_with_rows(alias, name, table, table.rows.clone())
     }
 
-    fn table_with_rows(
+    fn from_schema(
         alias: Option<&str>,
         name: &str,
-        table: &crate::catalog::Table,
+        columns: &[crate::catalog::TableColumn],
         rows: Vec<Vec<SqlValue>>,
     ) -> Self {
-        // `FROM dbo.airport` exposes the table as `airport`, not `dbo.airport`.
         let object = name.rsplit_once('.').map_or(name, |(_, object)| object);
         let qualifier = alias.unwrap_or(object).to_owned();
         Self {
             names: NameIndex::default(),
-            fields: table
-                .columns
+            fields: columns
                 .iter()
                 .map(|column| Field {
                     name: column.name.clone(),
@@ -169,6 +167,15 @@ impl Relation {
                 .collect(),
             rows,
         }
+    }
+
+    fn table_with_rows(
+        alias: Option<&str>,
+        name: &str,
+        table: &crate::catalog::Table,
+        rows: Vec<Vec<SqlValue>>,
+    ) -> Self {
+        Self::from_schema(alias, name, &table.columns, rows)
     }
 
     fn with_qualifier(mut self, alias: Option<&str>) -> Self {
@@ -351,6 +358,135 @@ pub(crate) fn execute(
     query: &Query,
 ) -> Result<Relation, EngineError> {
     QueryExecutor::new(database).execute_query(&Ctx::root(session), query)
+}
+
+/// Evaluates `SELECT @v = expr, … FROM …` row-by-row so expressions like
+/// `SELECT @s = @s + col FROM …` accumulate across rows, matching SQL Server.
+/// Returns `Ok(None)` when the query has aggregates, windows, `DISTINCT`,
+/// `TOP`, `ORDER BY`, `OFFSET`/`FETCH`, or CTEs so the caller falls back to
+/// `execute_query`.
+pub(crate) fn execute_select_assign_accumulating(
+    session: &mut Session,
+    database: &Database,
+    assign: &crate::ir::SelectAssign,
+) -> Result<Option<usize>, EngineError> {
+    if !assign.query.with.is_empty()
+        || assign.query.offset.is_some()
+        || assign.query.fetch.is_some()
+    {
+        return Ok(None);
+    }
+    let SetExpr::Select(select) = &assign.query.body else {
+        return Ok(None);
+    };
+    if select.distinct
+        || select.top.is_some()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || select.from.is_empty()
+        || select.projection.iter().any(|item| {
+            let mut wins = Vec::new();
+            collect_window_exprs(&item.expr, &mut wins);
+            contains_aggregate(&item.expr) || !wins.is_empty()
+        })
+    {
+        return Ok(None);
+    }
+    let executor = QueryExecutor::new(database);
+    let source = {
+        let ctx = Ctx::root(session);
+        let scan_ctx = ctx.with_filters(select.selection.as_ref(), &select.from);
+        let (source, selection) = executor.execute_from_with_predicate(
+            &scan_ctx,
+            &select.from,
+            select.selection.as_ref(),
+            None,
+        )?;
+        match &selection {
+            Some(predicate) => {
+                let frame = Frame {
+                    relation: &source,
+                    row: NO_ROW,
+                    ordinal: 0,
+                    group: None,
+                };
+                let filter_ctx = ctx.with_frame(frame);
+                let mut rows = Vec::with_capacity(source.rows.len());
+                for (index, row) in source.rows.iter().enumerate() {
+                    let row_ctx = filter_ctx.with_last_row(index);
+                    if executor.eval(&row_ctx, predicate)?.as_sql_bool() == Some(true) {
+                        rows.push(row.clone());
+                    }
+                }
+                Relation {
+                    names: NameIndex::default(),
+                    fields: source.fields,
+                    rows,
+                }
+            }
+            None => source,
+        }
+    };
+    let row_count = source.rows.len();
+    let order: Vec<usize> = if assign.query.order_by.is_empty() {
+        (0..row_count).collect()
+    } else {
+        let mut keyed = Vec::with_capacity(row_count);
+        {
+            let ctx = Ctx::root(session);
+            for index in 0..row_count {
+                let row_ctx = ctx.with_frame(Frame {
+                    relation: &source,
+                    row: index,
+                    ordinal: index,
+                    group: None,
+                });
+                let mut keys = Vec::with_capacity(assign.query.order_by.len());
+                for item in &assign.query.order_by {
+                    keys.push(executor.eval(&row_ctx, &item.expr)?);
+                }
+                keyed.push((index, keys));
+            }
+        }
+        keyed.sort_by(|(_, a), (_, b)| {
+            for ((left, right), item) in a.iter().zip(b).zip(&assign.query.order_by) {
+                let ord = match (left.is_null(), right.is_null()) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => compare_values(left, right).unwrap_or(Ordering::Equal),
+                };
+                let ord = if item.asc.unwrap_or(true) {
+                    ord
+                } else {
+                    ord.reverse()
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            Ordering::Equal
+        });
+        keyed.into_iter().map(|(index, _)| index).collect()
+    };
+    for (ordinal, index) in order.into_iter().enumerate() {
+        let mut updates = Vec::with_capacity(assign.targets.len());
+        {
+            let ctx = Ctx::root(session).with_frame(Frame {
+                relation: &source,
+                row: index,
+                ordinal,
+                group: None,
+            });
+            for (target, item) in assign.targets.iter().zip(&select.projection) {
+                updates.push((target.clone(), executor.eval(&ctx, &item.expr)?));
+            }
+        }
+        for (target, val) in updates {
+            session.set_variable(&target, val);
+        }
+    }
+    Ok(Some(row_count))
 }
 
 /// SQL Server's nesting limit for procedures, functions, triggers and views.
@@ -543,6 +679,19 @@ struct QueryExecutor<'a> {
     /// Semi-joins built for correlated `EXISTS` subqueries, keyed like
     /// `subqueries`.
     semi_joins: std::cell::RefCell<HashMap<usize, CachedSemiJoin>>,
+    /// Hash sets for large constant/variable `IN (...)` lists.
+    in_lists: std::cell::RefCell<HashMap<usize, Option<CachedInSet>>>,
+    /// Hash sets for uncorrelated `IN (SELECT ...)` subqueries.
+    in_subqueries: std::cell::RefCell<HashMap<usize, CachedInSet>>,
+    /// Materialised `sys.*` / `INFORMATION_SCHEMA.*` tables, built at most
+    /// once per statement so correlated subqueries and joins reuse both the
+    /// table and any `seek_indexes` built on it.
+    metadata_tables: std::cell::RefCell<HashMap<String, Rc<crate::catalog::Table>>>,
+}
+
+struct CachedInSet {
+    keys: HashSet<String>,
+    has_null: bool,
 }
 
 impl<'a> QueryExecutor<'a> {
@@ -553,7 +702,22 @@ impl<'a> QueryExecutor<'a> {
             range_indexes: std::cell::RefCell::new(HashMap::new()),
             subqueries: std::cell::RefCell::new(HashMap::new()),
             semi_joins: std::cell::RefCell::new(HashMap::new()),
+            in_lists: std::cell::RefCell::new(HashMap::new()),
+            in_subqueries: std::cell::RefCell::new(HashMap::new()),
+            metadata_tables: std::cell::RefCell::new(HashMap::new()),
         }
+    }
+
+    fn metadata_table(&self, name: &str) -> Option<Rc<crate::catalog::Table>> {
+        let key = name.to_ascii_lowercase();
+        if let Some(cached) = self.metadata_tables.borrow().get(&key) {
+            return Some(Rc::clone(cached));
+        }
+        let table = Rc::new(crate::catalog::metadata::source(self.database, name)?);
+        self.metadata_tables
+            .borrow_mut()
+            .insert(key, Rc::clone(&table));
+        Some(table)
     }
 
     // -----------------------------------------------------------------------
@@ -588,10 +752,19 @@ impl<'a> QueryExecutor<'a> {
         };
         let mut relation = relation;
         if query.offset.is_some() || query.fetch.is_some() {
+            let to_count = |value: &SqlValue| -> usize {
+                let n = match value {
+                    SqlValue::BigInt(v) => *v,
+                    SqlValue::Int(v) => i64::from(*v),
+                    SqlValue::SmallInt(v) => i64::from(*v),
+                    SqlValue::TinyInt(v) => i64::from(*v),
+                    SqlValue::Decimal(d) => i64::try_from(d.trunc()).unwrap_or(0),
+                    _ => i64::from(int_of(value).unwrap_or(0)),
+                };
+                usize::try_from(n).unwrap_or(0)
+            };
             let offset = match &query.offset {
-                Some(expr) => {
-                    usize::try_from(int_of(&self.eval(&ctx, expr)?).unwrap_or(0)).unwrap_or(0)
-                }
+                Some(expr) => to_count(&self.eval(&ctx, expr)?),
                 None => 0,
             };
             let total = relation.rows.len();
@@ -602,8 +775,7 @@ impl<'a> QueryExecutor<'a> {
                 }
                 Some(fetch) => {
                     let quantity = match &fetch.quantity {
-                        Some(expr) => usize::try_from(int_of(&self.eval(&ctx, expr)?).unwrap_or(0))
-                            .unwrap_or(0),
+                        Some(expr) => to_count(&self.eval(&ctx, expr)?),
                         None => 1,
                     };
                     start.saturating_add(quantity).min(total)
@@ -1420,9 +1592,8 @@ impl<'a> QueryExecutor<'a> {
                     self.check_read_locks(ctx, qualifier, table, hints, None)?;
                     return Ok(self.read_base_table(ctx, alias.as_deref(), name, table));
                 }
-                if let Some(table) = crate::catalog::metadata::source(self.database, name) {
-                    crate::activity::add_reads(ctx.session.id, scan_pages(&table));
-                    return Ok(Relation::from_table(alias.as_deref(), name, &table));
+                if let Some(table) = self.metadata_table(name) {
+                    return Ok(self.scan_or_seek(ctx, alias.as_deref(), name, &table));
                 }
                 if let Some(view) = self.database.view(name) {
                     let relation = self.execute_query(ctx, &view.query)?;
@@ -2395,16 +2566,26 @@ impl<'a> QueryExecutor<'a> {
         let JoinConstraint::On(on) = constraint else {
             return fallback(left);
         };
-        if ctx.lookup_cte(name).is_some()
-            || ctx.session.trigger_table(name).is_some()
-            || crate::executor::is_table_variable(name)
-            || ctx.session.temp_table(name).is_some()
-        {
+        if ctx.lookup_cte(name).is_some() || ctx.session.trigger_table(name).is_some() {
             return fallback(left);
         }
-        let Some(table) = self.database.table(name) else {
-            return fallback(left);
-        };
+        let owned_meta: Option<Rc<crate::catalog::Table>>;
+        let (table, is_base): (&crate::catalog::Table, bool) =
+            if crate::executor::is_table_variable(name) {
+                let Some(table) = ctx.session.table_variable(name) else {
+                    return fallback(left);
+                };
+                (table, false)
+            } else if let Some(table) = ctx.session.temp_table(name) {
+                (table, false)
+            } else if let Some(table) = self.database.table(name) {
+                (table, true)
+            } else if let Some(meta) = self.metadata_table(name) {
+                owned_meta = Some(meta);
+                (owned_meta.as_deref().unwrap(), false)
+            } else {
+                return fallback(left);
+            };
         // A small table is read whole, as SQL Server scans it; its lock
         // check still only meets the rows the join's keys reach.
         let small = table.rows.len() < 64;
@@ -2466,12 +2647,14 @@ impl<'a> QueryExecutor<'a> {
             keys.push(key);
         }
         let probe_keys: HashSet<&str> = keys.iter().filter_map(Option::as_deref).collect();
-        let reachable = |row: &[SqlValue]| {
-            row.get(column)
-                .and_then(join_key_value)
-                .is_some_and(|key| probe_keys.contains(key.as_str()))
-        };
-        self.check_read_locks(ctx, qualifier, table, hints, Some(&reachable))?;
+        if is_base {
+            let reachable = |row: &[SqlValue]| {
+                row.get(column)
+                    .and_then(join_key_value)
+                    .is_some_and(|key| probe_keys.contains(key.as_str()))
+            };
+            self.check_read_locks(ctx, qualifier, table, hints, Some(&reachable))?;
+        }
         if let Some(rows) = self.seek(ctx, exposed, table) {
             crate::activity::add_reads(
                 ctx.session.id,
@@ -2757,6 +2940,12 @@ impl<'a> QueryExecutor<'a> {
             });
         }
 
+        if left.rows.len() >= 4
+            && let Some(relation) = self.try_hash_apply(ctx, &left, factor, outer)?
+        {
+            return Ok(relation);
+        }
+
         let mut fields: Option<Vec<Field>> = None;
         let mut rows = Vec::with_capacity(left.rows.len());
         for index in 0..left.rows.len() {
@@ -2792,6 +2981,318 @@ impl<'a> QueryExecutor<'a> {
             fields: fields.unwrap_or_else(|| left.fields.clone()),
             rows,
         })
+    }
+
+    /// Decorrelated hash-indexed `CROSS APPLY` / `OUTER APPLY` for derived
+    /// subqueries whose only correlation to `left` is equality predicates in
+    /// `WHERE` (`inner_expr = outer_expr`). Evaluates the inner `FROM` once,
+    /// partitions rows into hash buckets, and runs `ORDER BY`/`TOP`/projection
+    /// only on each outer row's matching bucket.
+    fn try_hash_apply(
+        &self,
+        ctx: &Ctx<'_>,
+        left: &Relation,
+        factor: &TableFactor,
+        outer: bool,
+    ) -> Result<Option<Relation>, EngineError> {
+        let TableFactor::Derived {
+            query,
+            alias,
+            columns,
+        } = factor
+        else {
+            return Ok(None);
+        };
+        let SetExpr::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if !query.with.is_empty()
+            || query.offset.is_some()
+            || query.fetch.is_some()
+            || query.for_xml.is_some()
+            || query.for_json.is_some()
+            || select.into.is_some()
+            || !select.group_by.is_empty()
+            || select.having.is_some()
+            || select.from.is_empty()
+            || select.projection.iter().any(|item| {
+                let mut wins = Vec::new();
+                collect_window_exprs(&item.expr, &mut wins);
+                contains_aggregate(&item.expr) || !wins.is_empty()
+            })
+            || query.order_by.iter().any(|item| {
+                let mut wins = Vec::new();
+                collect_window_exprs(&item.expr, &mut wins);
+                contains_aggregate(&item.expr) || !wins.is_empty()
+            })
+        {
+            return Ok(None);
+        }
+        let Some(selection) = &select.selection else {
+            return Ok(None);
+        };
+        let mut names = Vec::new();
+        for item in &select.from {
+            if !from_is_decorrelatable(item) {
+                return Ok(None);
+            }
+            collect_from_names(item, &mut names);
+        }
+        if names.is_empty() {
+            return Ok(None);
+        }
+        if select
+            .top
+            .as_ref()
+            .is_some_and(|top| references_outer(&top.quantity, &names))
+        {
+            return Ok(None);
+        }
+        for item in &select.from {
+            for join in &item.joins {
+                let on_expr = match &join.operator {
+                    JoinOperator::Inner(JoinConstraint::On(e))
+                    | JoinOperator::Left(JoinConstraint::On(e))
+                    | JoinOperator::Right(JoinConstraint::On(e))
+                    | JoinOperator::Full(JoinConstraint::On(e)) => Some(e),
+                    _ => None,
+                };
+                if on_expr.is_some_and(|e| references_outer(e, &names)) {
+                    return Ok(None);
+                }
+            }
+        }
+
+        let mut conjuncts = Vec::new();
+        collect_conjuncts(selection, &mut conjuncts);
+        let mut inner_keys = Vec::new();
+        let mut outer_keys = Vec::new();
+        let mut residual_outer: Vec<Expr> = Vec::new();
+        let mut rest: Option<Expr> = None;
+        for conjunct in conjuncts {
+            if let Expr::Binary {
+                op: BinaryOp::Equal,
+                left: l,
+                right: r,
+            } = conjunct
+                && !contains_collate(conjunct)
+            {
+                let pair = match (
+                    references_outer(l, &names),
+                    references_inner(l, &names),
+                    references_outer(r, &names),
+                    references_inner(r, &names),
+                ) {
+                    (false, _, true, false) => Some((l, r)),
+                    (true, false, false, _) => Some((r, l)),
+                    _ => None,
+                };
+                if let Some((inner_side, outer_side)) = pair {
+                    inner_keys.push(inner_side.as_ref().clone());
+                    outer_keys.push(outer_side.as_ref().clone());
+                    continue;
+                }
+            }
+            if references_outer(conjunct, &names) {
+                residual_outer.push(conjunct.clone());
+                continue;
+            }
+            rest = Some(match rest {
+                None => conjunct.clone(),
+                Some(previous) => Expr::Binary {
+                    op: BinaryOp::And,
+                    left: Box::new(previous),
+                    right: Box::new(conjunct.clone()),
+                },
+            });
+        }
+        if outer_keys.is_empty() {
+            return Ok(None);
+        }
+
+        // Execute the decorrelated inner FROM + pure-inner WHERE once.
+        let mut detached = ctx.clone();
+        detached.frames.clear();
+        detached.windows = None;
+        detached.filters = None;
+        let scan_ctx = detached.with_filters(rest.as_ref(), &select.from);
+        let (mut inner_rel, leftover) =
+            match self.execute_from_with_predicate(&scan_ctx, &select.from, rest.as_ref(), None) {
+                Ok(result) => result,
+                Err(error) if error.is_lock_wait() => return Err(error),
+                Err(_) => return Ok(None),
+            };
+        if let Some(predicate) = leftover {
+            let mut rem = Vec::new();
+            collect_conjuncts(&predicate, &mut rem);
+            inner_rel = match self.filter_relation(&detached, inner_rel, &rem) {
+                Ok(rel) => rel,
+                Err(error) if error.is_lock_wait() => return Err(error),
+                Err(_) => return Ok(None),
+            };
+        }
+
+        // Build projection with both outer (`left`) and inner (`inner_rel`) frames
+        // in scope so projections/ORDER BY referencing outer columns resolve.
+        let outer_type_frame = Frame {
+            relation: left,
+            row: NO_ROW,
+            ordinal: 0,
+            group: None,
+        };
+        let inner_type_frame = Frame {
+            relation: &inner_rel,
+            row: NO_ROW,
+            ordinal: 0,
+            group: None,
+        };
+        let type_ctx = ctx
+            .with_frame(outer_type_frame)
+            .with_frame(inner_type_frame);
+        let projection = match self.build_projection(&type_ctx, &inner_rel, select) {
+            Ok(proj) => proj,
+            Err(_) => return Ok(None),
+        };
+        let raw_right_fields: Vec<Field> =
+            projection.iter().map(|item| item.field().clone()).collect();
+        let right_shell = Relation {
+            names: NameIndex::default(),
+            fields: raw_right_fields,
+            rows: Vec::new(),
+        }
+        .rename_columns(columns, alias.as_deref().unwrap_or("derived table"))?
+        .with_qualifier(alias.as_deref());
+        let right_fields = right_shell.fields;
+        let out_fields = {
+            let mut f = left.fields.clone();
+            f.extend(right_fields.iter().cloned());
+            f
+        };
+
+        // Partition inner rows by their correlation key tuple.
+        let mut buckets: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
+        let mut kinds: Vec<Option<char>> = vec![None; inner_keys.len()];
+        let mut key_buf = Vec::with_capacity(inner_keys.len());
+        for row_idx in 0..inner_rel.rows.len() {
+            let frame = Frame {
+                relation: &inner_rel,
+                row: row_idx,
+                ordinal: row_idx,
+                group: None,
+            };
+            let row_ctx = detached.with_frame(frame);
+            key_buf.clear();
+            let mut has_null = false;
+            for (pos, key_expr) in inner_keys.iter().enumerate() {
+                let value = match self.eval(&row_ctx, key_expr) {
+                    Ok(v) => v,
+                    Err(error) if error.is_lock_wait() => return Err(error),
+                    Err(_) => return Ok(None),
+                };
+                let Some(key) = join_key_value(&value) else {
+                    has_null = true;
+                    break;
+                };
+                let prefix = key.chars().next();
+                if let Some(expected) = kinds[pos] {
+                    if prefix != Some(expected) {
+                        return Ok(None);
+                    }
+                } else {
+                    kinds[pos] = prefix;
+                }
+                key_buf.push(key);
+            }
+            if !has_null {
+                buckets.entry(key_buf.clone()).or_default().push(row_idx);
+            }
+        }
+
+        let order_by = &query.order_by;
+        let mut out_rows = Vec::with_capacity(left.rows.len());
+        let null_right = null_row(right_fields.len());
+        let mut probe = Vec::with_capacity(outer_keys.len());
+
+        for (left_idx, left_row) in left.rows.iter().enumerate() {
+            let left_frame = Frame {
+                relation: left,
+                row: left_idx,
+                ordinal: 0,
+                group: None,
+            };
+            let left_ctx = ctx.with_frame(left_frame);
+            probe.clear();
+            let mut has_null = false;
+            for (expr, kind) in outer_keys.iter().zip(&kinds) {
+                let value = self.eval(&left_ctx, expr)?;
+                let Some(key) = join_key_value(&value) else {
+                    has_null = true;
+                    break;
+                };
+                if kind.is_some_and(|k| !key.starts_with(k)) {
+                    return Ok(None);
+                }
+                probe.push(key);
+            }
+            let matching = if has_null { None } else { buckets.get(&probe) };
+            let Some(bucket) = matching else {
+                if outer {
+                    out_rows.push(combined_row(left_row, &null_right));
+                }
+                continue;
+            };
+
+            let mut projected: Vec<ProjectedRow> = Vec::with_capacity(bucket.len());
+            for &row_idx in bucket {
+                let frame = Frame {
+                    relation: &inner_rel,
+                    row: row_idx,
+                    ordinal: projected.len(),
+                    group: None,
+                };
+                let row_ctx = left_ctx.with_frame(frame);
+                if !residual_outer.is_empty() {
+                    let mut passes = true;
+                    for pred in &residual_outer {
+                        if self.eval(&row_ctx, pred)?.as_sql_bool() != Some(true) {
+                            passes = false;
+                            break;
+                        }
+                    }
+                    if !passes {
+                        continue;
+                    }
+                }
+                let values = self.project_row(&row_ctx, &inner_rel, frame, &projection)?;
+                let keys = self.order_keys(&row_ctx, &values, &projection, order_by)?;
+                projected.push(ProjectedRow { values, keys });
+            }
+            if select.distinct {
+                let mut seen = HashSet::new();
+                projected.retain(|row| seen.insert(row_key(&row.values)));
+            }
+            if !order_by.is_empty() {
+                projected.sort_by(|l, r| compare_keys(order_by, &l.keys, &r.keys));
+            }
+            if let Some(top) = &select.top {
+                projected = self.apply_top(&detached, top, projected, order_by)?;
+            }
+            if projected.is_empty() {
+                if outer {
+                    out_rows.push(combined_row(left_row, &null_right));
+                }
+            } else {
+                for row in projected {
+                    out_rows.push(combined_row(left_row, &row.values));
+                }
+            }
+        }
+
+        Ok(Some(Relation {
+            names: NameIndex::default(),
+            fields: out_fields,
+            rows: out_rows,
+        }))
     }
 
     // -----------------------------------------------------------------------
@@ -3680,6 +4181,55 @@ impl<'a> QueryExecutor<'a> {
             } => {
                 let value = self.eval(ctx, expr)?;
                 let collation = collation_of(expr).unwrap_or_default();
+                if list.len() >= 16 && collation == Collation::DEFAULT {
+                    let key = list.as_ptr() as usize;
+                    let cached = {
+                        let mut cache = self.in_lists.borrow_mut();
+                        if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(key) {
+                            let built = if list
+                                .iter()
+                                .all(|e| matches!(e, Expr::Literal(_) | Expr::Variable(_)))
+                            {
+                                let mut keys = HashSet::with_capacity(list.len());
+                                let mut has_null = false;
+                                let mut all_hashable = true;
+                                for item in list {
+                                    let val = self.eval(ctx, item)?;
+                                    if val.is_null() {
+                                        has_null = true;
+                                    } else if let Some(k) = join_key_value(&val) {
+                                        keys.insert(k);
+                                    } else {
+                                        all_hashable = false;
+                                        break;
+                                    }
+                                }
+                                all_hashable.then_some(CachedInSet { keys, has_null })
+                            } else {
+                                None
+                            };
+                            entry.insert(built);
+                        }
+                        cache.get(&key).and_then(|v| v.as_ref()).map(|set| {
+                            if value.is_null() {
+                                (false, true)
+                            } else if let Some(k) = join_key_value(&value) {
+                                (set.keys.contains(&k), set.has_null)
+                            } else {
+                                (false, set.has_null)
+                            }
+                        })
+                    };
+                    if let Some((found, unknown)) = cached {
+                        return Ok(if found {
+                            SqlValue::Bit(!*negated)
+                        } else if unknown {
+                            SqlValue::Null
+                        } else {
+                            SqlValue::Bit(*negated)
+                        });
+                    }
+                }
                 let mut unknown = value.is_null();
                 let mut found = false;
                 for item in list {
@@ -3711,6 +4261,40 @@ impl<'a> QueryExecutor<'a> {
             } => {
                 let value = self.eval(ctx, expr)?;
                 let relation = self.subquery(ctx, subquery)?;
+                if relation.rows.len() >= 16 {
+                    let rkey = Rc::as_ptr(&relation) as usize;
+                    let probed = {
+                        let mut cache = self.in_subqueries.borrow_mut();
+                        let entry = cache.entry(rkey).or_insert_with(|| {
+                            let mut keys = HashSet::with_capacity(relation.rows.len());
+                            let mut has_null = false;
+                            for row in &relation.rows {
+                                let Some(item) = row.first() else { continue };
+                                if item.is_null() {
+                                    has_null = true;
+                                } else if let Some(k) = join_key_value(item) {
+                                    keys.insert(k);
+                                }
+                            }
+                            CachedInSet { keys, has_null }
+                        });
+                        if value.is_null() {
+                            Some((false, true))
+                        } else {
+                            join_key_value(&value)
+                                .map(|k| (entry.keys.contains(&k), entry.has_null))
+                        }
+                    };
+                    if let Some((found, unknown)) = probed {
+                        return Ok(if found {
+                            SqlValue::Bit(!*negated)
+                        } else if unknown {
+                            SqlValue::Null
+                        } else {
+                            SqlValue::Bit(*negated)
+                        });
+                    }
+                }
                 let mut unknown = value.is_null();
                 let mut found = false;
                 for row in &relation.rows {
@@ -3799,6 +4383,9 @@ impl<'a> QueryExecutor<'a> {
             }
             Expr::Exists { subquery, negated } => {
                 if let Some(found) = self.semi_join_exists(ctx, subquery)? {
+                    return Ok(SqlValue::Bit(found != *negated));
+                }
+                if let Some(found) = self.fast_single_table_exists(ctx, subquery)? {
                     return Ok(SqlValue::Bit(found != *negated));
                 }
                 let relation = self.subquery(ctx, subquery)?;
@@ -3905,6 +4492,140 @@ impl<'a> QueryExecutor<'a> {
         Ok(Some(plan.keys.contains(&probe)))
     }
 
+    /// Zero-copy fast path for `EXISTS (SELECT ... FROM single_table WHERE ...)`
+    /// that projects only the columns referenced by `WHERE` and returns as soon
+    /// as the first matching row is found.
+    fn fast_single_table_exists(
+        &self,
+        ctx: &Ctx<'_>,
+        query: &Query,
+    ) -> Result<Option<bool>, EngineError> {
+        let SetExpr::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if !query.with.is_empty()
+            || query.offset.is_some()
+            || query.fetch.is_some()
+            || query.for_xml.is_some()
+            || query.for_json.is_some()
+            || select.top.is_some()
+            || select.into.is_some()
+            || !select.group_by.is_empty()
+            || select.having.is_some()
+            || select.from.len() != 1
+            || !select.from[0].joins.is_empty()
+            || select.projection.iter().any(|item| {
+                let mut wins = Vec::new();
+                collect_window_exprs(&item.expr, &mut wins);
+                contains_aggregate(&item.expr) || !wins.is_empty()
+            })
+        {
+            return Ok(None);
+        }
+        let Some(selection) = &select.selection else {
+            return Ok(None);
+        };
+        let TableFactor::Table { name, alias, hints } = &select.from[0].relation else {
+            return Ok(None);
+        };
+        if ctx.ctes.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
+            || ctx.session.trigger_table(name).is_some()
+        {
+            return Ok(None);
+        }
+        let qualifier = alias
+            .as_deref()
+            .unwrap_or_else(|| name.rsplit_once('.').map_or(name.as_str(), |(_, o)| o));
+        let table: &crate::catalog::Table = if crate::executor::is_table_variable(name) {
+            let Some(t) = ctx.session.table_variable(name) else {
+                return Ok(None);
+            };
+            t
+        } else if let Some(t) = ctx.session.temp_table(name) {
+            t
+        } else if let Some(t) = self.database.table(name) {
+            self.check_read_locks(ctx, qualifier, t, hints, None)?;
+            t
+        } else {
+            return Ok(None);
+        };
+        if table.rows.len() < 16 {
+            return Ok(None);
+        }
+
+        // If an equality seek applies, use it directly (fall back when empty so
+        // constant-folding errors in residual WHERE predicates still surface).
+        let scan_ctx = ctx.with_filters(Some(selection), &select.from);
+        if let Some(rows) = self.seek(&scan_ctx, qualifier, table) {
+            if rows.is_empty() {
+                return Ok(None);
+            }
+            let rel = Relation::from_schema(alias.as_deref(), name, &table.columns, rows);
+            for row_idx in 0..rel.rows.len() {
+                let frame = Frame {
+                    relation: &rel,
+                    row: row_idx,
+                    ordinal: row_idx,
+                    group: None,
+                };
+                let row_ctx = ctx.with_frame(frame);
+                if self.eval(&row_ctx, selection)?.as_sql_bool() == Some(true) {
+                    return Ok(Some(true));
+                }
+            }
+            return Ok(Some(false));
+        }
+
+        // Only project the columns referenced in `selection` into a reusable
+        // 1-row buffer so scanning a wide table (e.g. 40 columns) never clones
+        // the whole table. Bail out if `selection` contains a nested subquery
+        // (whose correlated column references are not walked by
+        // `collect_column_names`).
+        if contains_subquery(selection) {
+            return Ok(None);
+        }
+        let mut needed_vec = Vec::new();
+        collect_column_names(selection, &mut needed_vec);
+        let needed_names: HashSet<String> = needed_vec
+            .into_iter()
+            .map(|s| s.rsplit('.').next().unwrap_or(&s).to_ascii_lowercase())
+            .collect();
+        let mut col_indices = Vec::new();
+        let mut fields = Vec::new();
+        for (idx, col) in table.columns.iter().enumerate() {
+            if needed_names.contains(&col.name.to_ascii_lowercase()) {
+                col_indices.push(idx);
+                fields.push(Field {
+                    name: col.name.clone(),
+                    qualifier: Some(qualifier.to_owned()),
+                    data_type: col.data_type,
+                });
+            }
+        }
+        let mut rel = Relation {
+            names: NameIndex::default(),
+            fields,
+            rows: vec![vec![SqlValue::Null; col_indices.len()]],
+        };
+        for (ordinal, src_row) in table.rows.iter().enumerate() {
+            let dst = &mut rel.rows[0];
+            for (dst_idx, &src_idx) in col_indices.iter().enumerate() {
+                dst[dst_idx] = src_row[src_idx].clone();
+            }
+            let frame = Frame {
+                relation: &rel,
+                row: 0,
+                ordinal,
+                group: None,
+            };
+            let row_ctx = ctx.with_frame(frame);
+            if self.eval(&row_ctx, selection)?.as_sql_bool() == Some(true) {
+                return Ok(Some(true));
+            }
+        }
+        Ok(Some(false))
+    }
+
     fn plan_semi_join(
         &self,
         ctx: &Ctx<'_>,
@@ -3952,9 +4673,14 @@ impl<'a> QueryExecutor<'a> {
             } = conjunct
                 && !contains_collate(conjunct)
             {
-                let pair = match (outer_column(left, &names), outer_column(right, &names)) {
-                    (false, true) => Some((left, right)),
-                    (true, false) => Some((right, left)),
+                let pair = match (
+                    references_outer(left, &names),
+                    references_inner(left, &names),
+                    references_outer(right, &names),
+                    references_inner(right, &names),
+                ) {
+                    (false, _, true, false) => Some((left, right)),
+                    (true, false, false, _) => Some((right, left)),
                     _ => None,
                 };
                 if let Some((inner_side, outer_side)) = pair {
@@ -4092,6 +4818,7 @@ impl<'a> QueryExecutor<'a> {
             "FETCH_STATUS" => SqlValue::Int(ctx.session.fetch_status),
             "DATEFIRST" => SqlValue::Int(7),
             "SPID" => SqlValue::Int(i32::try_from(ctx.session.id).unwrap_or(i32::MAX)),
+            "LOCK_TIMEOUT" => SqlValue::Int(ctx.session.lock_timeout_ms()),
             "ERROR" => SqlValue::Int(0),
             _ => return Err(EngineError::unsupported(format!("global @@{name}"), 1)),
         })
@@ -4368,10 +5095,39 @@ impl<'a> QueryExecutor<'a> {
                 if text.is_null() || find.is_null() || replacement.is_null() {
                     return Ok(SqlValue::Null);
                 }
+                let find_str = match &find {
+                    SqlValue::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
+                    other => std::borrow::Cow::Owned(other.to_display_string()),
+                };
+                if find_str.is_empty() {
+                    return Ok(match text {
+                        SqlValue::String(s) => SqlValue::String(s),
+                        other => SqlValue::String(other.to_display_string()),
+                    });
+                }
+                let ascii_non_alpha =
+                    find_str.is_ascii() && find_str.bytes().all(|b| !b.is_ascii_alphabetic());
+                if ascii_non_alpha && let SqlValue::String(s) = text {
+                    if !s.contains(find_str.as_ref()) {
+                        return Ok(SqlValue::String(s));
+                    }
+                    let rep_str = match &replacement {
+                        SqlValue::String(r) => std::borrow::Cow::Borrowed(r.as_str()),
+                        other => std::borrow::Cow::Owned(other.to_display_string()),
+                    };
+                    return Ok(SqlValue::String(
+                        s.replace(find_str.as_ref(), rep_str.as_ref()),
+                    ));
+                }
+                let text_str = text.to_display_string();
+                let rep_str = match &replacement {
+                    SqlValue::String(r) => std::borrow::Cow::Borrowed(r.as_str()),
+                    other => std::borrow::Cow::Owned(other.to_display_string()),
+                };
                 Ok(SqlValue::String(text_replace(
-                    &text.to_display_string(),
-                    &find.to_display_string(),
-                    &replacement.to_display_string(),
+                    &text_str,
+                    find_str.as_ref(),
+                    rep_str.as_ref(),
                 )))
             }
             "STUFF" => {
@@ -4760,6 +5516,16 @@ impl<'a> QueryExecutor<'a> {
                 Ok(SqlValue::Int(i32::from(
                     !value.is_null() && coerce(value, SqlType::DateTime).is_ok(),
                 )))
+            }
+            "ISJSON" => {
+                let value = self.eval(ctx, arg(args, 0)?)?;
+                if value.is_null() {
+                    return Ok(SqlValue::Null);
+                }
+                let text = value.to_display_string();
+                let valid = serde_json::from_str::<serde_json::Value>(&text)
+                    .is_ok_and(|v| v.is_object() || v.is_array());
+                Ok(SqlValue::Int(i32::from(valid)))
             }
             "GETUTCDATE" | "SYSUTCDATETIME" => Ok(SqlValue::DateTime(ctx.session.now)),
             "SESSION_CONTEXT" => {
@@ -5292,7 +6058,7 @@ impl<'a> QueryExecutor<'a> {
                     "DATEFROMPARTS" => SqlType::Date,
                     "DATETIMEFROMPARTS" | "GETUTCDATE" => SqlType::DateTime,
                     "SYSUTCDATETIME" => SqlType::DateTime2 { scale: 7 },
-                    "ISDATE" => SqlType::Int,
+                    "ISDATE" | "ISJSON" => SqlType::Int,
                     "IIF" => coalesce_type(self.argument_types(ctx, args.get(1..).unwrap_or(&[]))?),
                     "SESSION_CONTEXT" => SqlType::NVarChar { length: 4000 },
                     "ROUND" => args
@@ -7242,15 +8008,185 @@ fn collect_from_names(item: &TableWithJoins, out: &mut Vec<String>) {
     }
 }
 
-/// Whether `expr` is a column qualified by a name outside `names`, the
+fn contains_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::TryCast { expr, .. }
+        | Expr::Convert { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::XmlValue { expr, .. } => contains_subquery(expr),
+        Expr::Binary { left, right, .. }
+        | Expr::Like {
+            expr: left,
+            pattern: right,
+            ..
+        } => contains_subquery(left) || contains_subquery(right),
+        Expr::Function { args, .. } => args.iter().any(contains_subquery),
+        Expr::MethodCall { receiver, args, .. } => {
+            contains_subquery(receiver) || args.iter().any(contains_subquery)
+        }
+        Expr::GeographyPoint { lat, lon, srid } => {
+            contains_subquery(lat) || contains_subquery(lon) || contains_subquery(srid)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => contains_subquery(expr) || contains_subquery(low) || contains_subquery(high),
+        Expr::InList { expr, list, .. } => {
+            contains_subquery(expr) || list.iter().any(contains_subquery)
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+        } => {
+            operand.as_deref().is_some_and(contains_subquery)
+                || conditions
+                    .iter()
+                    .any(|(w, t)| contains_subquery(w) || contains_subquery(t))
+                || else_result.as_deref().is_some_and(contains_subquery)
+        }
+        _ => false,
+    }
+}
+
+fn from_is_decorrelatable(item: &TableWithJoins) -> bool {
+    fn factor_ok(factor: &TableFactor) -> bool {
+        match factor {
+            TableFactor::Table { .. } => true,
+            TableFactor::NestedJoin { table, .. } => from_is_decorrelatable(table),
+            _ => false,
+        }
+    }
+    if !factor_ok(&item.relation) {
+        return false;
+    }
+    item.joins.iter().all(|join| {
+        !matches!(
+            join.operator,
+            JoinOperator::CrossApply | JoinOperator::OuterApply
+        ) && factor_ok(&join.relation)
+    })
+}
+
+/// Whether `expr` contains a column qualified by a name outside `names`, the
 /// `FROM` of the subquery it appears in: a reference to an outer row.
-fn outer_column(expr: &Expr, names: &[String]) -> bool {
+fn references_outer(expr: &Expr, names: &[String]) -> bool {
     match expr {
         Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
             let owner = &parts[parts.len() - 2];
             !names.iter().any(|name| name.eq_ignore_ascii_case(owner))
         }
-        Expr::Cast { expr, .. } | Expr::Convert { expr, .. } => outer_column(expr, names),
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::TryCast { expr, .. }
+        | Expr::Convert { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::XmlValue { expr, .. } => references_outer(expr, names),
+        Expr::Binary { left, right, .. }
+        | Expr::Like {
+            expr: left,
+            pattern: right,
+            ..
+        } => references_outer(left, names) || references_outer(right, names),
+        Expr::Function { args, .. } => args.iter().any(|arg| references_outer(arg, names)),
+        Expr::MethodCall { receiver, args, .. } => {
+            references_outer(receiver, names) || args.iter().any(|arg| references_outer(arg, names))
+        }
+        Expr::GeographyPoint { lat, lon, srid } => {
+            references_outer(lat, names)
+                || references_outer(lon, names)
+                || references_outer(srid, names)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            references_outer(expr, names)
+                || references_outer(low, names)
+                || references_outer(high, names)
+        }
+        Expr::InList { expr, list, .. } => {
+            references_outer(expr, names) || list.iter().any(|item| references_outer(item, names))
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|e| references_outer(e, names))
+                || conditions
+                    .iter()
+                    .any(|(w, t)| references_outer(w, names) || references_outer(t, names))
+                || else_result
+                    .as_deref()
+                    .is_some_and(|e| references_outer(e, names))
+        }
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether `expr` may reference a column of the inner `FROM` (`names`).
+fn references_inner(expr: &Expr, names: &[String]) -> bool {
+    match expr {
+        Expr::Identifier(_) | Expr::Star | Expr::QualifiedWildcard(_) => true,
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            let owner = &parts[parts.len() - 2];
+            names.iter().any(|name| name.eq_ignore_ascii_case(owner))
+        }
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::TryCast { expr, .. }
+        | Expr::Convert { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::XmlValue { expr, .. } => references_inner(expr, names),
+        Expr::Binary { left, right, .. }
+        | Expr::Like {
+            expr: left,
+            pattern: right,
+            ..
+        } => references_inner(left, names) || references_inner(right, names),
+        Expr::Function { args, .. } => args.iter().any(|arg| references_inner(arg, names)),
+        Expr::MethodCall { receiver, args, .. } => {
+            references_inner(receiver, names) || args.iter().any(|arg| references_inner(arg, names))
+        }
+        Expr::GeographyPoint { lat, lon, srid } => {
+            references_inner(lat, names)
+                || references_inner(lon, names)
+                || references_inner(srid, names)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            references_inner(expr, names)
+                || references_inner(low, names)
+                || references_inner(high, names)
+        }
+        Expr::InList { expr, list, .. } => {
+            references_inner(expr, names) || list.iter().any(|item| references_inner(item, names))
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|e| references_inner(e, names))
+                || conditions
+                    .iter()
+                    .any(|(w, t)| references_inner(w, names) || references_inner(t, names))
+                || else_result
+                    .as_deref()
+                    .is_some_and(|e| references_inner(e, names))
+        }
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
         _ => false,
     }
 }
@@ -7601,6 +8537,13 @@ fn same_character(left: char, right: char) -> bool {
 pub(crate) fn text_replace(text: &str, find: &str, replacement: &str) -> String {
     if find.is_empty() {
         return text.to_owned();
+    }
+    if find.is_ascii() && find.bytes().all(|b| !b.is_ascii_alphabetic()) {
+        return if text.contains(find) {
+            text.replace(find, replacement)
+        } else {
+            text.to_owned()
+        };
     }
     let text: Vec<char> = text.chars().collect();
     let find: Vec<char> = find.chars().collect();
@@ -8158,6 +9101,7 @@ fn compare(
     if left.is_null() || right.is_null() {
         return Ok(SqlValue::Null);
     }
+    validate_numeric_string_compare(left, right)?;
     let Some(ordering) = compare_values_with(left, right, collation) else {
         return Ok(SqlValue::Null);
     };
@@ -8171,6 +9115,83 @@ fn compare(
         _ => false,
     };
     Ok(SqlValue::Bit(matches))
+}
+
+/// SQL Server data type precedence promotes a string operand to the numeric
+/// operand's type when comparing them. Comparing an integer column against a
+/// fractional or non-numeric string (e.g. `'1.5'` or `'abc'`) fails with
+/// Msg 8114 / Msg 245 rather than returning false.
+pub(crate) fn validate_numeric_string_compare(
+    left: &SqlValue,
+    right: &SqlValue,
+) -> Result<(), EngineError> {
+    let (num, text) = match (left, right) {
+        (SqlValue::String(s), other) | (other, SqlValue::String(s)) if is_numeric_value(other) => {
+            (other, s.as_str())
+        }
+        _ => return Ok(()),
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    match num {
+        SqlValue::BigInt(_) if trimmed.parse::<i64>().is_err() => {
+            return Err(EngineError::new(
+                8114,
+                16,
+                5,
+                "Error converting data type nvarchar to bigint.",
+                1,
+            ));
+        }
+        SqlValue::Int(_) if trimmed.parse::<i32>().is_err() => {
+            return Err(EngineError::new(
+                245,
+                16,
+                1,
+                format!(
+                    "Conversion failed when converting the nvarchar value '{text}' to data type int."
+                ),
+                1,
+            ));
+        }
+        SqlValue::SmallInt(_) if trimmed.parse::<i16>().is_err() => {
+            return Err(EngineError::new(
+                245,
+                16,
+                1,
+                format!(
+                    "Conversion failed when converting the nvarchar value '{text}' to data type smallint."
+                ),
+                1,
+            ));
+        }
+        SqlValue::TinyInt(_) if trimmed.parse::<u8>().is_err() => {
+            return Err(EngineError::new(
+                245,
+                16,
+                1,
+                format!(
+                    "Conversion failed when converting the nvarchar value '{text}' to data type tinyint."
+                ),
+                1,
+            ));
+        }
+        SqlValue::Decimal(_) | SqlValue::Money(_) | SqlValue::Float(_) | SqlValue::Real(_)
+            if trimmed.parse::<Decimal>().is_err() && trimmed.parse::<f64>().is_err() =>
+        {
+            return Err(EngineError::new(
+                8114,
+                16,
+                5,
+                "Error converting data type nvarchar to numeric.",
+                1,
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Precision and scale of an exact numeric operand, which SQL Server's
@@ -8910,15 +9931,15 @@ pub(crate) fn convert(
     target: SqlType,
     style: Option<i32>,
 ) -> Result<SqlValue, EngineError> {
-    let cast = coerce(value, target)?;
-    match style {
-        Some(style) if is_character(target) => {
-            let text =
-                crate::datetime::format_with_style(&cast, style).map_or(cast, SqlValue::String);
-            Ok(truncate_cast(text, target))
-        }
-        _ => Ok(truncate_cast(cast, target)),
+    if let Some(style) = style
+        && is_character(target)
+        && !value.is_null()
+        && let Some(text) = crate::datetime::format_with_style(&value, style)
+    {
+        return Ok(truncate_cast(SqlValue::String(text), target));
     }
+    let cast = coerce(value, target)?;
+    Ok(truncate_cast(cast, target))
 }
 
 fn is_character(target: SqlType) -> bool {

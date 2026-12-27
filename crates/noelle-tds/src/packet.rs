@@ -171,7 +171,7 @@ impl<S> MessageStream<S> {
     {
         let mut payload = Vec::new();
         let mut first: Option<PacketHeader> = None;
-        let mut last_status: Status;
+        let mut combined_status = Status::empty();
 
         loop {
             let mut raw = [0_u8; HEADER_LEN];
@@ -199,7 +199,7 @@ impl<S> MessageStream<S> {
             } else {
                 first = Some(header);
             }
-            last_status = header.status;
+            combined_status |= header.status;
 
             if header.status.contains(Status::EOM) {
                 break;
@@ -209,7 +209,7 @@ impl<S> MessageStream<S> {
         let first = first.expect("loop only breaks after at least one packet");
         Ok(Some(Message {
             packet_type: first.packet_type,
-            status: last_status,
+            status: combined_status,
             payload,
         }))
     }
